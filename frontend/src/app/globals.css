@@ -1,0 +1,210 @@
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,200..800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+   SensAI Design Tokens (see design.md)
+   Stone base + purple accent (shadcn base-nova style)
+
+   Tokens store raw oklch channel values (L C H) so Tailwind can
+   apply opacity modifiers via `oklch(var(--token) / <alpha-value>)`.
+   ============================================================ */
+
+:root {
+  --radius: 1rem;
+
+  --background: 1 0 0;
+  --foreground: 0.147 0.004 49.25;
+  --card: 1 0 0;
+  --card-foreground: 0.147 0.004 49.25;
+  --popover: 1 0 0;
+  --popover-foreground: 0.147 0.004 49.25;
+  --primary: 0.541 0.281 293.009;
+  --primary-foreground: 0.969 0.016 293.756;
+  --secondary: 0.967 0.001 286.375;
+  --secondary-foreground: 0.21 0.006 285.885;
+  --muted: 0.97 0.001 106.424;
+  --muted-foreground: 0.446 0.013 58.071;
+  --accent: 0.93 0.05 293;
+  --accent-foreground: 0.3 0.15 293;
+  --destructive: 0.577 0.245 27.325;
+  --destructive-foreground: 0.985 0 0;
+  --border: 0.923 0.003 48.717;
+  --input: 0.923 0.003 48.717;
+  --ring: 0.709 0.01 56.259;
+
+  --chart-1: 0.811 0.111 293.571;
+  --chart-2: 0.606 0.25 292.717;
+  --chart-3: 0.541 0.281 293.009;
+  --chart-4: 0.491 0.27 292.581;
+  --chart-5: 0.432 0.232 292.759;
+
+  --sidebar: 0.985 0.001 106.423;
+  --sidebar-foreground: 0.147 0.004 49.25;
+  --sidebar-primary: 0.541 0.281 293.009;
+  --sidebar-accent: 0.93 0.05 293;
+  --sidebar-accent-foreground: 0.3 0.15 293;
+  --sidebar-border: 0.923 0.003 48.717;
+  --sidebar-ring: 0.541 0.281 293.009;
+
+  /* ---- Legacy aliases (keeps existing components on-palette) ---- */
+  --bg-primary: var(--background);
+  --bg-secondary: var(--card);
+  --bg-tertiary: var(--muted);
+  --border-light: var(--input);
+  --text-primary: var(--foreground);
+  --text-secondary: var(--secondary-foreground);
+  --text-muted: var(--muted-foreground);
+  --success: 0.723 0.192 149.579;
+  --error: var(--destructive);
+  --warning: 0.769 0.188 70.08;
+  --info: 0.623 0.214 259.815;
+}
+
+.dark {
+  --background: 0.147 0.004 49.25;
+  --foreground: 0.985 0.001 106.423;
+  --card: 0.216 0.006 56.043;
+  --card-foreground: 0.985 0.001 106.423;
+  --popover: 0.216 0.006 56.043;
+  --popover-foreground: 0.985 0.001 106.423;
+  --primary: 0.606 0.25 292.717;
+  --primary-foreground: 0.969 0.016 293.756;
+  --secondary: 0.274 0.006 286.033;
+  --secondary-foreground: 0.985 0 0;
+  --muted: 0.268 0.007 34.298;
+  --muted-foreground: 0.709 0.01 56.259;
+  --accent: 0.3 0.08 293;
+  --accent-foreground: 0.9 0.05 293;
+  --destructive: 0.704 0.191 22.216;
+  --destructive-foreground: 0.985 0 0;
+  /* Approximates white @ 10%/15% alpha over the stone background */
+  --border: 0.32 0.006 56.043;
+  --input: 0.36 0.006 56.043;
+  --ring: 0.553 0.013 58.071;
+
+  --sidebar: 0.216 0.006 56.043;
+  --sidebar-foreground: 0.985 0.001 106.423;
+  --sidebar-primary: 0.606 0.25 292.717;
+  --sidebar-accent: 0.3 0.08 293;
+  --sidebar-accent-foreground: 0.9 0.05 293;
+  --sidebar-border: 0.32 0.006 56.043;
+  --sidebar-ring: 0.606 0.25 292.717;
+
+  /* ---- Legacy aliases resolve through the overridden values above ---- */
+  --bg-primary: var(--background);
+  --bg-secondary: var(--card);
+  --bg-tertiary: var(--muted);
+  --border-light: var(--input);
+  --text-primary: var(--foreground);
+  --text-secondary: var(--secondary-foreground);
+  --text-muted: var(--muted-foreground);
+  --success: 0.723 0.192 149.579;
+  --error: var(--destructive);
+  --warning: 0.769 0.188 70.08;
+  --info: 0.623 0.214 259.815;
+}
+
+@layer base {
+  html {
+    font-size: 90%;
+  }
+
+  body {
+    background-color: oklch(var(--background));
+    color: oklch(var(--foreground));
+    font-family: 'Bricolage Grotesque', ui-sans-serif, system-ui, sans-serif;
+    @apply min-h-screen overflow-x-hidden antialiased;
+  }
+
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, monospace !important;
+  }
+
+  * {
+    border-color: oklch(var(--border));
+  }
+
+  *::-webkit-scrollbar {
+    display: none;
+  }
+
+  * {
+    scrollbar-width: none;
+  }
+}
+
+@layer components {
+  .terminal {
+    @apply rounded-lg border border-border p-4 font-mono text-sm;
+    background: linear-gradient(135deg, oklch(var(--card)) 0%, color-mix(in oklch, oklch(var(--card)) 92%, black) 100%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 4px 20px rgba(0, 0, 0, 0.35);
+  }
+
+  .glass-panel {
+    background: color-mix(in oklch, oklch(var(--card)) 88%, transparent);
+    backdrop-filter: blur(20px);
+    border: 1px solid oklch(var(--border));
+  }
+
+  .shadow-panel {
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25), 0 2px 8px rgba(0, 0, 0, 0.15);
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 8px;
+    display: block;
+  }
+
+  .scrollbar-track-gray-900::-webkit-scrollbar-track {
+    background: oklch(var(--muted));
+    border-radius: 4px;
+  }
+
+  .scrollbar-thumb-gray-700::-webkit-scrollbar-thumb {
+    background: oklch(var(--border));
+    border-radius: 4px;
+  }
+
+  .scrollbar-thumb-gray-700:hover::-webkit-scrollbar-thumb {
+    background: oklch(var(--muted-foreground));
+  }
+
+  .animate-blink {
+    animation: blink 1s infinite;
+  }
+
+  /* Design-system page frame: decorative vertical border lines on desktop */
+  .page-frame {
+    position: relative;
+  }
+
+  @media (min-width: 768px) {
+    .page-frame::before,
+    .page-frame::after {
+      content: '';
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: oklch(var(--border));
+      pointer-events: none;
+    }
+
+    .page-frame::before {
+      left: 0;
+    }
+
+    .page-frame::after {
+      right: 0;
+    }
+  }
+}
+
+@keyframes blink {
+  0%, 50% { opacity: 1; }
+  51%, 100% { opacity: 0; }
+}
