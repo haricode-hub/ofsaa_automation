@@ -206,3 +206,28 @@ pm2 logs frontend --lines 50
 grep -r "192.168.0.166" frontend/.next/static --include="*.js" -l
 # If no results → rebuild: cd frontend && bun run build
 ```
+
+---
+
+## Option 3 — Docker Compose
+
+Needs Docker Engine with the Compose plugin.
+
+```bash
+cp .env.example .env                    # set SERVER_IP
+cp backend/.env.example backend/.env    # fill in Git repo URL and credentials
+docker compose up -d --build
+```
+
+Open `http://<SERVER_IP>:3000`. Ports 3000 and 8000 must be open in the firewall.
+
+| Task | Command |
+|------|---------|
+| Status | `docker compose ps` |
+| Logs | `docker compose logs -f backend` |
+| Update | `git pull && docker compose up -d --build` |
+| Stop | `docker compose down` (add `-v` only to delete task logs and state) |
+
+- Do not update or restart while an installation or patch is running; it stops the task.
+- After changing `SERVER_IP` or `BACKEND_PORT`, run `docker compose up -d --build`.
+- In `backend/.env`, put single quotes around any value that contains `$`.
