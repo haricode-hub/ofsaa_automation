@@ -64,10 +64,10 @@ export default function HomePage() {
           <main className="pb-16">
             <div className="mb-6">
               <h1 className="text-2xl font-black tracking-tight md:text-3xl">
-                OFSAA FCCM Installation
+                OFSAA FCCM Automation
               </h1>
               <p className="mt-1 text-sm text-muted-foreground">
-                Configure the target environment, select modules, review, and deploy.
+                Install, upgrade, and deploy OFSAA FCCM on your target environment.
               </p>
             </div>
 
