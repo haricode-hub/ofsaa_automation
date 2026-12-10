@@ -5,6 +5,7 @@ All values are parameterized — nothing hardcoded.
 """
 
 import logging
+import re
 from typing import Callable, Awaitable, Optional, List
 
 from services.ssh_service import SSHService
@@ -291,6 +292,48 @@ class RestoreService:
 
         # ── Step 1: Drop existing schemas ──
         await log("[RESTORE] Step 1: Dropping existing schemas")
+        # Lock the accounts and kill live sessions (e.g. WebLogic connection
+        # pools) so nothing holds the schemas open or reconnects mid-restore.
+        await log("[RESTORE]   Locking schema accounts and killing open sessions...")
+        kill_plsql = (
+            "BEGIN\n"
+            "  FOR s IN (SELECT sid, serial# FROM v$session WHERE username = '{schema}') LOOP\n"
+            "    BEGIN\n"
+            "      EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial# || ''' IMMEDIATE';\n"
+            "    EXCEPTION WHEN OTHERS THEN NULL;\n"
+            "    END;\n"
+            "  END LOOP;\n"
+            "END;\n"
+            "/\n"
+        )
+        for schema in schema_list:
+            exists_pre = await self._run_sql_silent(
+                host, user, passwd, env, sys_pass,
+                f"SELECT username FROM dba_users WHERE username = '{schema}';",
+                container=pdb_name,
+            )
+            if schema not in exists_pre:
+                continue
+            await self._run_sql(
+                host, user, passwd, env, sys_pass,
+                f"ALTER USER {schema} ACCOUNT LOCK;",
+                container=pdb_name,
+            )
+            left = ""
+            for _attempt in range(3):
+                await self._run_sql(
+                    host, user, passwd, env, sys_pass,
+                    kill_plsql.replace("{schema}", schema),
+                    container=pdb_name, timeout=120,
+                )
+                left = await self._run_sql_silent(
+                    host, user, passwd, env, sys_pass,
+                    f"SELECT count(*) FROM v$session WHERE username = '{schema}';",
+                    container=pdb_name,
+                )
+                if left.strip().split()[-1:] == ["0"]:
+                    break
+            await log(f"[RESTORE]   {schema}: sessions remaining = {left.strip()}")
         for schema in schema_list:
             exists = await self._run_sql_silent(
                 host, user, passwd, env, sys_pass,
@@ -429,10 +472,18 @@ ORDER BY username;
         for line in impdp_out.splitlines():
             await log(f"[RESTORE] {line}")
 
+        impdp_failed = False
         if "IMPDP_EXIT=0" in impdp_out:
             await log("[RESTORE]   impdp completed successfully ✓")
         elif "IMPDP_EXIT=" in impdp_out:
             await log("[RESTORE] WARNING: impdp finished with non-zero exit code (may have warnings)")
+            _tail_chk = await self.ssh.execute_command(
+                host, user, passwd, f"tail -40 {impdp_log} 2>/dev/null"
+            )
+            _tail_txt = _tail_chk.get("stdout") or ""
+            # "completed with N error(s)" is tolerable; anything else is a failed import
+            if "successfully completed" not in _tail_txt and "completed with" not in _tail_txt:
+                impdp_failed = True
             tail_result = await self.ssh.execute_command(
                 host, user, passwd, f"tail -30 {impdp_log} 2>/dev/null"
             )
@@ -443,6 +494,7 @@ ORDER BY username;
                     await log(f"[RESTORE]     {line}")
         else:
             await log("[RESTORE] WARNING: Could not determine impdp exit status")
+            impdp_failed = True
             tail_result = await self.ssh.execute_command(
                 host, user, passwd, f"tail -30 {impdp_log} 2>/dev/null"
             )
@@ -451,6 +503,10 @@ ORDER BY username;
                 await log(f"[RESTORE]   impdp log (last 30 lines):")
                 for line in tail_out.splitlines():
                     await log(f"[RESTORE]     {line}")
+
+        if impdp_failed:
+            await log("[RESTORE] ERROR: impdp did not complete - DB restore FAILED")
+            return {"success": False, "logs": logs, "error": "impdp failed"}
 
         # ── Step 5: Recompile invalid objects ──
         await log("[RESTORE] Step 5: Recompiling invalid objects")
@@ -490,6 +546,25 @@ WHERE owner IN ({schema_in_clause})
 GROUP BY owner ORDER BY owner;
 """, container=pdb_name)
         await log(f"[RESTORE]   Table counts: {tbl_counts}")
+
+        # Sanity check: tables imported (per impdp log) vs tables present now
+        imp_cnt = await self.ssh.execute_command(
+            host, user, passwd,
+            f"grep -c '^. . imported' {impdp_log} 2>/dev/null",
+        )
+        try:
+            imported_n = int((imp_cnt.get("stdout") or "0").strip().splitlines()[-1])
+        except Exception:
+            imported_n = 0
+        total_tables = 0
+        for _l in (tbl_counts or "").splitlines():
+            _m = re.search(r":\s*(\d+)\s+tables", _l)
+            if _m:
+                total_tables += int(_m.group(1))
+        await log(f"[RESTORE]   Tables imported per impdp log: {imported_n}; tables present: {total_tables}")
+        if imported_n and total_tables < int(imported_n * 0.9):
+            await log("[RESTORE] ERROR: far fewer tables present than imported - DB restore FAILED")
+            return {"success": False, "logs": logs, "error": "table count mismatch after impdp"}
 
         seg_space = await self._run_sql_silent(
             host, user, passwd, env, sys_pass, f"""

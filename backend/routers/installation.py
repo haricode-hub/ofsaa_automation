@@ -1197,6 +1197,74 @@ async def _restore_on_sanc_failure(
     await trace("Previous state restore process completed")
 
 
+async def _restore_on_crr_failure(
+    task_id: str,
+    request: InstallationRequest,
+    svc,
+    trace,
+) -> None:
+    """Restore to SANC (else ECM, else BD) state after CRR failure."""
+    await tm.append_output(task_id, "\n[RECOVERY] ==================== CRR FAILURE - RESTORING PREVIOUS STATE ====================")
+    await tm.update_status(task_id, "running", "Restoring to previous state after CRR failure", module="RESTORE")
+    tm.save_task_context(task_id, rollback_status="started", rollback_module="CRR")
+
+    db_sys_pass = request.db_sys_password or getattr(request, "schema_default_password", None)
+    db_service = request.crr_schema_jdbc_service or request.schema_jdbc_service
+    if not db_sys_pass or not db_service:
+        await tm.append_output(task_id, "[RECOVERY] WARNING: db_sys_password or schema_jdbc_service not provided.")
+        await tm.append_output(task_id, "[RECOVERY] Cannot auto-restore DB schemas. Manual restore required.")
+
+    gate_tag = (tm.task_context.get(task_id) or {}).get("selected_backup_tag")
+    restore_order = ["SANC", "ECM", "BD"]
+    if gate_tag in restore_order:
+        restore_order = [gate_tag] + [t for t in restore_order if t != gate_tag]
+    manifest_result = await svc.select_restore_manifest(
+        request,
+        restore_order,
+        on_log=lambda line: tm.append_output(task_id, line),
+    )
+    if not manifest_result.get("success"):
+        await tm.append_output(task_id, "[RECOVERY] ERROR: No valid restore manifest found for previous state.")
+        await tm.append_output(task_id, f"[RECOVERY] {manifest_result.get('error', 'Manifest selection failed')}")
+        await trace("Previous-state restore manifest selection failed")
+        return
+
+    selected_tag = manifest_result["manifest"].get("tag", "unknown")
+    await tm.update_status(task_id, "running", f"Restoring to {selected_tag} state after CRR failure", module="RESTORE")
+    tm.save_task_context(task_id, restore_manifest_path=manifest_result.get("manifest_path"), restore_target_tag=selected_tag)
+    try:
+        restore_result = await svc.full_restore_from_manifest(
+            request.host,
+            request.username,
+            request.password,
+            manifest=manifest_result["manifest"],
+            db_sys_password=db_sys_pass or "",
+            db_oracle_sid=getattr(request, "oracle_sid", None) or "OFSAADB",
+            db_ssh_host=getattr(request, "db_ssh_host", None),
+            db_ssh_username=getattr(request, "db_ssh_username", None),
+            db_ssh_password=getattr(request, "db_ssh_password", None),
+            schema_password=getattr(request, "schema_default_password", None),
+        )
+    except BaseException as _frm_exc:
+        import traceback as _tb
+        await tm.append_output(task_id, f"[RECOVERY] ERROR: Restore operation raised unexpectedly: {type(_frm_exc).__name__}: {_frm_exc}")
+        await tm.append_output(task_id, f"[RECOVERY] Traceback: {_tb.format_exc()}")
+        raise
+    await tm.append_output(task_id, "\n".join(restore_result.get("logs", [])))
+
+    restored_tag = restore_result.get("restored_tag", "unknown")
+    if restore_result.get("success"):
+        tm.save_task_context(task_id, rollback_status="completed", rollback_target=restored_tag)
+        await tm.append_output(task_id, f"[RECOVERY] Restored to {restored_tag} state successfully. You can retry CRR installation.")
+    else:
+        tm.save_task_context(task_id, rollback_status="failed", rollback_target=restored_tag, rollback_failed_steps=restore_result.get("failed_steps", []))
+        failed = restore_result.get("failed_steps", [])
+        await tm.append_output(task_id, f"[RECOVERY] WARNING: Some restore steps failed: {', '.join(failed)}")
+        await tm.append_output(task_id, "[RECOVERY] Please manually complete the failed steps before retrying CRR.")
+
+    await trace("Previous state restore process completed")
+
+
 async def _take_backup(
     task_id: str,
     svc,
@@ -1355,6 +1423,7 @@ async def run_installation_process(task_id: str, request: InstallationRequest):
             request,
             module_name,
             on_log=lambda line: tm.append_output(task_id, line),
+            on_step=lambda text: tm.update_status(task_id, "running", text, module="BACKUP"),
         )
         if result.get("manifest_path"):
             tm.save_task_context(
@@ -1406,7 +1475,7 @@ async def run_installation_process(task_id: str, request: InstallationRequest):
         if request.install_bdpack and not request.resume_from_checkpoint:
             await tm.update_status(task_id, module="BD_PACK")
 
-            if not request.install_ecm and not request.install_sanc:
+            if not request.install_ecm and not request.install_sanc and not request.install_crr:
                 await tm.append_output(task_id, "[INFO] Clearing filesystem caches before BD Pack...")
                 await svc.ssh_service.execute_command(request.host, request.username, request.password, "echo 2 | sudo tee /proc/sys/vm/drop_caches")
 
@@ -1792,7 +1861,7 @@ async def run_installation_process(task_id: str, request: InstallationRequest):
             if request.installation_mode == "force_reinstall":
                 governor = svc.backup_restore_governor
                 purged = await governor.manifests.purge_manifests_for_tags(
-                    governor.db_target(request), request.host, ["ECM", "SANC"]
+                    governor.db_target(request), request.host, ["ECM", "SANC", "CRR"]
                 )
                 if purged:
                     await tm.append_output(task_id, f"[BACKUP-GOVERNOR] Force reinstall: purged {len(purged)} stale ECM/SANC manifest(s)")
@@ -2137,13 +2206,165 @@ async def run_installation_process(task_id: str, request: InstallationRequest):
             await tm.append_output(task_id, "[INFO] SANC Pack backup phase complete")
 
         # ═══════════════════════════════════════════════════════════════════
+        # CRR PACK
+        # ═══════════════════════════════════════════════════════════════════
+        if request.install_crr:
+            await tm.update_status(task_id, module="CRR_PACK")
+            await tm.append_output(task_id, "\n[INFO] ==================== CRR MODULE INSTALLATION ====================")
+
+            await tm.append_output(task_id, "[INFO] Clearing filesystem caches before CRR Pack...")
+            await svc.ssh_service.execute_command(request.host, request.username, request.password, "echo 2 | sudo tee /proc/sys/vm/drop_caches")
+
+            if not await ensure_valid_backup_before_module("CRR"):
+                await handle_failure("CRR backup validation failed", "Could not verify or create a proper backup before CRR")
+                return
+
+            async def _crr_fail(step_msg: str, final_msg: str) -> None:
+                await tm.append_output(task_id, f"\n[RECOVERY] {step_msg}. Initiating restore to previous state...")
+                await _restore_on_crr_failure(task_id, request, svc, trace)
+                await mark_restored_and_failed(f"{final_msg} - restored to previous state")
+
+            # CRR Step 1: Download and extract (existing kit folder is reused, never removed)
+            _check_cancelled(task_id)
+            await tm.update_status(task_id, "running", "Downloading and extracting CRR installer kit", module="CRR_PACK")
+            await trace("Starting CRR installer download/extract step")
+            crr_download_result = await svc.download_and_extract_crr_installer(request.host, request.username, request.password)
+            await tm.append_output(task_id, "\n".join(crr_download_result.get("logs", [])))
+            if not crr_download_result.get("success"):
+                await _crr_fail("CRR download failed", "CRR installer download failed")
+                return
+            await trace("CRR installer download/extract step completed")
+
+            # CRR Step 2: chmod -R 755
+            _check_cancelled(task_id)
+            await tm.update_status(task_id, "running", "Setting CRR kit permissions")
+            crr_perm_result = await svc.set_crr_permissions(request.host, request.username, request.password)
+            await tm.append_output(task_id, "\n".join(crr_perm_result.get("logs", [])))
+            if not crr_perm_result.get("success"):
+                await _crr_fail("CRR permissions failed", "CRR permission setup failed")
+                return
+
+            # CRR Step 3: Apply config files (patched in git, copied into the kit)
+            _check_cancelled(task_id)
+            await tm.update_status(task_id, "running", "Applying CRR configuration files")
+            await trace("Starting CRR config apply step")
+            crr_cfg_result = await svc.apply_crr_config_files(
+                request.host, request.username, request.password,
+                crr_schema={
+                    "crr_schema_jdbc_host": request.crr_schema_jdbc_host,
+                    "crr_schema_jdbc_port": request.crr_schema_jdbc_port,
+                    "crr_schema_jdbc_service": request.crr_schema_jdbc_service,
+                    "crr_schema_host": request.crr_schema_host,
+                    "crr_schema_setup_env": request.crr_schema_setup_env,
+                    "crr_schema_is_tcps": request.crr_schema_is_tcps,
+                    "crr_schema_prefix_schema_name": request.crr_schema_prefix_schema_name,
+                    "crr_schema_apply_same_for_all": request.crr_schema_apply_same_for_all,
+                    "crr_schema_default_password": request.crr_schema_default_password,
+                    "crr_schema_datafile_dir": request.crr_schema_datafile_dir,
+                    "crr_schema_tablespace_autoextend": request.crr_schema_tablespace_autoextend,
+                    "crr_schema_config_schema_name": request.crr_schema_config_schema_name,
+                    "crr_schema_atomic_schema_name": request.crr_schema_atomic_schema_name,
+                },
+                rr_upload_model=request.crr_rr_upload_model or "1",
+                aai_updates={
+                    "WEBAPPSERVERTYPE": request.aai_webappservertype,
+                    "DBSERVER_IP": request.aai_dbserver_ip,
+                    "ORACLE_SID/SERVICE_NAME": request.aai_oracle_service_name,
+                    "ABS_DRIVER_PATH": request.aai_abs_driver_path,
+                    "OLAP_SERVER_IMPLEMENTATION": request.aai_olap_server_implementation,
+                    "SFTP_ENABLE": request.aai_sftp_enable,
+                    "FILE_TRANSFER_PORT": request.aai_file_transfer_port,
+                    "JAVAPORT": request.aai_javaport,
+                    "NATIVEPORT": request.aai_nativeport,
+                    "AGENTPORT": request.aai_agentport,
+                    "ICCPORT": request.aai_iccport,
+                    "ICCNATIVEPORT": request.aai_iccnativeport,
+                    "OLAPPORT": request.aai_olapport,
+                    "MSGPORT": request.aai_msgport,
+                    "ROUTERPORT": request.aai_routerport,
+                    "AMPORT": request.aai_amport,
+                    "HTTPS_ENABLE": request.aai_https_enable,
+                    "WEB_SERVER_IP": request.aai_web_server_ip,
+                    "WEB_SERVER_PORT": request.aai_web_server_port,
+                    "CONTEXT_NAME": request.aai_context_name,
+                    "WEBAPP_CONTEXT_PATH": request.aai_webapp_context_path,
+                    "WEB_LOCAL_PATH": request.aai_web_local_path,
+                    "WEBLOGIC_DOMAIN_HOME": request.aai_weblogic_domain_home,
+                    "OFSAAI_FTPSHARE_PATH": request.aai_ftspshare_path,
+                    "OFSAAI_SFTP_USER_ID": request.aai_sftp_user_id,
+                },
+            )
+            await tm.append_output(task_id, "\n".join(crr_cfg_result.get("logs", [])))
+            if not crr_cfg_result.get("success"):
+                await _crr_fail("CRR config apply failed", "CRR config files apply failed")
+                return
+            await trace("CRR config apply step completed")
+
+            # CRR Step 4: osc.sh (SYS user/password and Y confirmations auto-answered)
+            _check_cancelled(task_id)
+            await tm.update_status(task_id, "running", "Running CRR schema creator (osc.sh)")
+            await trace("Starting CRR osc.sh step")
+            crr_osc_result = await svc.run_crr_osc_schema_creator(
+                request.host, request.username, request.password,
+                on_output_callback=output_callback,
+                on_prompt_callback=make_osc_prompt_callback(tm, task_id, request.db_sys_password or ""),
+            )
+            await tm.append_output(task_id, "\n".join(crr_osc_result.get("logs", [])))
+            if not crr_osc_result.get("success"):
+                await _crr_fail("CRR osc.sh failed", "CRR osc.sh execution failed")
+                return
+            await trace("CRR osc.sh step completed")
+
+            # CRR Step 5: EXCEL_MAPPING_MASTER backup in the CONFIG schema
+            _check_cancelled(task_id)
+            await tm.update_status(task_id, "running", "Backing up EXCEL_MAPPING_MASTER in CONFIG schema")
+            await trace("Starting CRR EXCEL_MAPPING_MASTER backup step")
+            crr_cfg_schema = request.crr_schema_config_schema_name or request.schema_config_schema_name or ""
+            crr_sql_result = await svc.run_crr_excel_mapping_backup(
+                request.host, request.username, request.password,
+                config_schema=crr_cfg_schema,
+                schema_password=request.crr_schema_default_password or request.schema_default_password or "",
+                db_host=request.crr_schema_jdbc_host or request.schema_jdbc_host or "",
+                db_port=request.crr_schema_jdbc_port or request.schema_jdbc_port or 1521,
+                db_service=request.crr_schema_jdbc_service or request.schema_jdbc_service or "",
+            )
+            await tm.append_output(task_id, "\n".join(crr_sql_result.get("logs", [])))
+            if not crr_sql_result.get("success"):
+                await tm.append_output(task_id, f"[ERROR] {crr_sql_result.get('error')}")
+                await _crr_fail("CRR EXCEL_MAPPING_MASTER backup failed", "CRR EXCEL_MAPPING_MASTER backup failed")
+                return
+
+            # CRR Step 6: setup.sh SILENT
+            _check_cancelled(task_id)
+            await tm.update_status(task_id, "running", "Running CRR setup (setup.sh SILENT)")
+            await trace("Starting CRR setup.sh SILENT step")
+            crr_setup_result = await svc.run_crr_setup_silent(
+                request.host, request.username, request.password,
+                on_output_callback=output_callback,
+                on_prompt_callback=make_setup_prompt_callback(tm, task_id),
+            )
+            await tm.append_output(task_id, "\n".join(crr_setup_result.get("logs", [])))
+            if not crr_setup_result.get("success"):
+                await _crr_fail("CRR setup.sh failed", "CRR setup.sh SILENT execution failed")
+                return
+            await trace("CRR setup.sh SILENT step completed")
+            await tm.append_output(task_id, "[OK] CRR Module installation completed")
+
+            await tm.append_output(task_id, "\n[INFO] ==================== CRR SUCCESS BACKUP ====================")
+            await _take_backup(task_id, svc, request, "CRR", trace)
+            await tm.append_output(task_id, "[INFO] CRR Pack backup phase complete")
+
+        # ═══════════════════════════════════════════════════════════════════
         # COMPLETION
         # ═══════════════════════════════════════════════════════════════════
         task.status = "completed"
         task.progress = 100
         final_module = "BD_PACK"
         final_step = steps[9]
-        if request.install_sanc:
+        if request.install_crr:
+            final_module = "CRR_PACK"
+            final_step = "Running CRR setup (setup.sh SILENT)"
+        elif request.install_sanc:
             final_module = "SANC_PACK"
             final_step = "Running SANC setup (setup.sh SILENT)"
         elif request.install_ecm:
@@ -2167,7 +2388,10 @@ async def run_installation_process(task_id: str, request: InstallationRequest):
         # Module-based restore on cancel
         current_module = getattr(task, "current_module", None)
         try:
-            if current_module == "SANC_PACK":
+            if current_module == "CRR_PACK":
+                await tm.append_output(task_id, "[CANCEL] Cancelled during CRR Pack. Restoring to previous state...")
+                await asyncio.shield(_restore_on_crr_failure(task_id, request, svc, trace))
+            elif current_module == "SANC_PACK":
                 await tm.append_output(task_id, "[CANCEL] Cancelled during SANC Pack. Restoring to previous state...")
                 await asyncio.shield(_restore_on_sanc_failure(task_id, request, svc, trace))
             elif current_module == "ECM_PACK":
@@ -2222,7 +2446,11 @@ async def recover_interrupted_tasks() -> None:
 
         await tm.append_output(task_id, "[RECOVERY] Backend restart detected. Starting automatic recovery for interrupted task.")
         try:
-            if task.current_module == "SANC_PACK":
+            if task.current_module == "CRR_PACK":
+                await _restore_on_crr_failure(task_id, request, svc, trace)
+                task.error = "Recovered after backend restart; retry CRR if needed"
+                await tm.update_status(task_id, "failed", "Recovered after backend restart; retry CRR if needed")
+            elif task.current_module == "SANC_PACK":
                 await _restore_on_sanc_failure(task_id, request, svc, trace)
                 task.error = "Recovered after backend restart; retry SANC if needed"
                 await tm.update_status(task_id, "failed", "Recovered after backend restart; retry SANC if needed")

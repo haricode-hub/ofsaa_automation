@@ -3405,6 +3405,641 @@ class InstallerService:
         logs = [f"[OK] SANC setup.sh SILENT completed from {setup_path}"] + summary_logs
         return {"success": True, "logs": logs}
 
+    # ============== CRR MODULE ==============
+
+    CRR_KIT_ROOT = "/u01/Installation_Kit/CRR_PACK_INSTALLATION_KIT"
+    CRR_KIT_DIR = "/u01/Installation_Kit/CRR_PACK_INSTALLATION_KIT/OFS_CRR_PACK"
+    CRR_REPO_FOLDER = "CRR_PACK"
+
+    async def download_and_extract_crr_installer(self, host: str, username: str, password: str) -> dict:
+        """Extract the CRR kit (CRR_PACK/p33940400_81100_Linux-x86-64.zip) into CRR_PACK_INSTALLATION_KIT.
+
+        An existing OFS_CRR_PACK folder is reused, never removed.
+        """
+        logs: list[str] = []
+        target_dir = self.CRR_KIT_ROOT
+        repo_dir = Config.REPO_DIR
+        safe_dir_cfg = f"-c safe.directory={repo_dir}"
+        ensure_target_dir_cmd = self._ensure_oracle_owned_dir_cmd(target_dir)
+
+        await self.ssh_service.execute_command(host, username, password, ensure_target_dir_cmd, get_pty=True)
+        check_existing = await self.validation.check_directory_exists(host, username, password, self.CRR_KIT_DIR)
+        if check_existing.get("exists"):
+            logs.append("[OK] CRR installer kit already extracted - reusing existing OFS_CRR_PACK")
+            return {"success": True, "logs": logs}
+
+        git_auth_setup = self._git_auth_setup_cmd()
+        cmd_prepare = (
+            f"{git_auth_setup}"
+            f"if [ -d {repo_dir}/.git ]; then "
+            f"cd {repo_dir} && "
+            f"(git -c http.sslVerify=false -c protocol.version=2 {safe_dir_cfg} pull --ff-only --no-tags || "
+            f"(git config --global --add safe.directory {repo_dir} && git -c http.sslVerify=false -c protocol.version=2 {safe_dir_cfg} pull --ff-only --no-tags)); "
+            f"else git -c http.sslVerify=false -c protocol.version=2 clone --depth 1 --single-branch --no-tags {Config.REPO_URL} {repo_dir}; fi"
+        )
+        result = await self.ssh_service.execute_command(host, username, password, cmd_prepare, timeout=1800, get_pty=True)
+        if not result.get("success"):
+            if result.get("stdout"):
+                logs.append(result["stdout"])
+            if result.get("stderr"):
+                logs.append(result["stderr"])
+            return {"success": False, "logs": logs, "error": result.get("stderr") or "Failed to prepare CRR installer repo"}
+        logs.append("[OK] Repository ready for CRR installer kit")
+
+        find_zip_cmd = (
+            f"installer_zip=$(ls -1t {repo_dir}/{self.CRR_REPO_FOLDER}/p33940400*.zip 2>/dev/null | head -n 1); "
+            "if [ -z \"$installer_zip\" ]; then "
+            f"installer_zip=$(ls -1t {repo_dir}/{self.CRR_REPO_FOLDER}/*.zip 2>/dev/null | head -n 1); "
+            "fi; "
+            "if [ -z \"$installer_zip\" ]; then "
+            f"installer_zip=$(find {repo_dir} -maxdepth 4 -type f -name '*33940400*.zip' 2>/dev/null | head -n 1); "
+            "fi; "
+            "if [ -z \"$installer_zip\" ]; then echo 'INSTALLER_ZIP_NOT_FOUND'; exit 1; fi; "
+            "echo $installer_zip"
+        )
+        zip_result = await self.ssh_service.execute_command(host, username, password, find_zip_cmd)
+        if not zip_result.get("success") or "INSTALLER_ZIP_NOT_FOUND" in (zip_result.get("stdout") or ""):
+            return {"success": False, "logs": logs, "error": "CRR installer kit zip not found in repo (CRR_PACK/p33940400_81100_Linux-x86-64.zip)"}
+        zip_path = (zip_result.get("stdout") or "").splitlines()[0].strip()
+        logs.append(f"[INFO] CRR installer zip found: {zip_path}")
+
+        unzip_cmd = (
+            "if command -v bsdtar >/dev/null 2>&1; then "
+            f"bsdtar -xf {shell_escape(zip_path)} -C {target_dir}; "
+            "else "
+            f"unzip -oq {shell_escape(zip_path)} -d {target_dir}; "
+            "fi"
+        )
+        unzip_cmd_shell = f"bash -lc {shell_escape(unzip_cmd)}"
+        if username == "oracle":
+            unzip_as_oracle_cmd = f"{ensure_target_dir_cmd} && {unzip_cmd_shell}"
+        else:
+            unzip_as_oracle_cmd = (
+                f"{ensure_target_dir_cmd} && "
+                "if command -v sudo >/dev/null 2>&1; then "
+                f"(sudo chmod a+r {shell_escape(zip_path)} 2>/dev/null || true) && "
+                f"sudo -u oracle {unzip_cmd_shell}; "
+                "else "
+                f"(chmod a+r {shell_escape(zip_path)} 2>/dev/null || true) && "
+                f"su - oracle -c {shell_escape(unzip_cmd_shell)}; "
+                "fi"
+            )
+        unzip_result = await self.ssh_service.execute_command(
+            host, username, password, unzip_as_oracle_cmd, timeout=1800, get_pty=True
+        )
+        if not unzip_result.get("success"):
+            if unzip_result.get("stdout"):
+                logs.append(unzip_result["stdout"])
+            if unzip_result.get("stderr"):
+                logs.append(unzip_result["stderr"])
+            return {
+                "success": False,
+                "logs": logs,
+                "error": unzip_result.get("stderr") or unzip_result.get("stdout") or "Failed to unzip CRR installer kit",
+            }
+        logs.append("[OK] CRR installer kit extracted")
+
+        check_after = await self.validation.check_directory_exists(host, username, password, self.CRR_KIT_DIR)
+        if not check_after.get("exists"):
+            return {"success": False, "logs": logs, "error": "OFS_CRR_PACK folder not found after unzip"}
+        return {"success": True, "logs": logs}
+
+    async def set_crr_permissions(self, host: str, username: str, password: str) -> dict:
+        """chmod -R 755 OFS_CRR_PACK (owned by oracle:oinstall so the installer can write its logs/conf)."""
+        cmd = f"chown -R oracle:oinstall {self.CRR_KIT_DIR} && chmod -R 755 {self.CRR_KIT_DIR}"
+        result = await self.ssh_service.execute_command(host, username, password, cmd, get_pty=True)
+        if not result.get("success"):
+            return {"success": False, "logs": [], "error": result.get("stderr") or "Failed to set CRR permissions"}
+        return {"success": True, "logs": ["[OK] chmod -R 755 applied on OFS_CRR_PACK (owner oracle:oinstall)"]}
+
+    def _patch_ofs_crr_schema_in_content(self, content: str, **kw) -> str:
+        """Patch OFS_CRR_SCHEMA_IN.xml. Same rules as SANC; autoextend only if provided; no DIRECTORY element.
+
+        Also makes sure <IS_TCPS> is present (the installer's XSD requires it right before JDBC_URL;
+        the kit's file ships without it) and sets SETUPINFO PREFIX_SCHEMA_NAME.
+        """
+        out = self._patch_ofs_sanc_schema_in_content(
+            content,
+            sanc_schema_jdbc_host=kw.get("crr_schema_jdbc_host"),
+            sanc_schema_jdbc_port=kw.get("crr_schema_jdbc_port"),
+            sanc_schema_jdbc_service=kw.get("crr_schema_jdbc_service"),
+            sanc_schema_host=kw.get("crr_schema_host"),
+            sanc_schema_setup_env=kw.get("crr_schema_setup_env"),
+            sanc_schema_apply_same_for_all=kw.get("crr_schema_apply_same_for_all"),
+            sanc_schema_default_password=kw.get("crr_schema_default_password"),
+            sanc_schema_datafile_dir=kw.get("crr_schema_datafile_dir") or None,
+            sanc_schema_tablespace_autoextend=kw.get("crr_schema_tablespace_autoextend") or None,
+            sanc_schema_external_directory_value=None,
+            sanc_schema_config_schema_name=kw.get("crr_schema_config_schema_name"),
+            sanc_schema_atomic_schema_name=kw.get("crr_schema_atomic_schema_name"),
+        )
+        is_tcps = str(kw.get("crr_schema_is_tcps") or "FALSE").strip().upper()
+        if is_tcps not in ("TRUE", "FALSE"):
+            is_tcps = "FALSE"
+        if "<IS_TCPS>" in out:
+            out = re.sub(r"<IS_TCPS>.*?</IS_TCPS>", f"<IS_TCPS>{is_tcps}</IS_TCPS>", out, count=1, flags=re.DOTALL)
+        else:
+            out = re.sub(
+                r"(<APP_PACK_ID>.*?</APP_PACK_ID>)",
+                lambda m: m.group(1) + f"\n\t<IS_TCPS>{is_tcps}</IS_TCPS>",
+                out, count=1, flags=re.DOTALL,
+            )
+        prefix = kw.get("crr_schema_prefix_schema_name")
+        if prefix:
+            out = re.sub(
+                r'(<SETUPINFO\b[^>]*\bPREFIX_SCHEMA_NAME=")[^"]*(")',
+                lambda m: f"{m.group(1)}{prefix}{m.group(2)}",
+                out,
+            )
+        return out
+
+    async def _patch_crr_repo_file(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        *,
+        repo_dir: str,
+        repo_name: str,
+        kit_rel: str,
+        patch_fn: Callable[[str], tuple],
+        label: str,
+    ) -> dict:
+        """Patch one CRR config file kept in <repo>/CRR_PACK/<repo_name>.
+
+        If the repo does not have it yet it is seeded from the extracted kit first,
+        so the pushed copy becomes the source of truth for later runs.
+        """
+        logs: list[str] = []
+        repo_path = f"{repo_dir}/{self.CRR_REPO_FOLDER}/{repo_name}"
+        kit_path = f"{self.CRR_KIT_DIR}/{kit_rel}"
+        seeded = False
+        exists = await self.ssh_service.execute_command(
+            host, username, password, f"test -f {shell_escape(repo_path)} && echo FOUND"
+        )
+        if not (exists.get("success") and "FOUND" in (exists.get("stdout") or "")):
+            seed = await self.ssh_service.execute_command(
+                host, username, password,
+                f"mkdir -p {shell_escape(repo_dir + '/' + self.CRR_REPO_FOLDER)} && cp -f {shell_escape(kit_path)} {shell_escape(repo_path)}",
+                get_pty=True,
+            )
+            if not seed.get("success"):
+                return {"success": False, "logs": logs, "error": f"{label} not in repo and kit copy failed: {kit_path}"}
+            seeded = True
+            logs.append(f"[INFO] {label} not in repo - seeded from kit into {self.CRR_REPO_FOLDER}/{repo_name}")
+
+        read = await self._read_remote_file(host, username, password, repo_path)
+        if not read.get("success"):
+            return {"success": False, "logs": logs, "error": read.get("error")}
+        original = read.get("content", "")
+        patched, warnings = patch_fn(original)
+        logs.extend(warnings)
+        changed = patched != original
+        if changed:
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            await self.ssh_service.execute_command(host, username, password, f"cp -f {repo_path} {repo_path}.backup.{ts}", get_pty=True)
+            write = await self._write_remote_file(host, username, password, repo_path, patched)
+            if not write.get("success"):
+                return {"success": False, "logs": logs, "error": write.get("error")}
+            logs.append(f"[OK] Updated {label} in repo")
+        else:
+            logs.append(f"[INFO] No changes needed for {label}")
+        return {"success": True, "logs": logs, "changed": changed or seeded, "repo_path": repo_path, "kit_path": kit_path}
+
+    async def apply_crr_config_files_from_repo(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        *,
+        crr_schema: Optional[dict] = None,
+        rr_upload_model: Optional[str] = None,
+        aai_updates: Optional[dict] = None,
+    ) -> dict:
+        """Patch CRR config files in the git repo with UI values, copy them into the kit, push to git."""
+        logs: list[str] = []
+        repo_dir = Config.REPO_DIR
+        kit_dir = self.CRR_KIT_DIR
+        safe_dir_cfg = f"-c safe.directory={repo_dir}"
+        git_auth_setup = self._git_auth_setup_cmd()
+        fast_config_apply = str(Config.FAST_CONFIG_APPLY).strip().lower() in {"1", "true", "yes", "y"}
+        ensure_kit_root_cmd = self._ensure_oracle_owned_dir_cmd(self.CRR_KIT_ROOT)
+
+        if fast_config_apply:
+            cmd_prepare_repo = (
+                f"{ensure_kit_root_cmd} && {git_auth_setup}"
+                f"if [ -d {repo_dir}/.git ]; then echo 'REPO_READY_FAST'; "
+                f"else git -c http.sslVerify=false -c protocol.version=2 clone --depth 1 --single-branch --no-tags {Config.REPO_URL} {repo_dir}; fi"
+            )
+        else:
+            cmd_prepare_repo = (
+                f"{ensure_kit_root_cmd} && {git_auth_setup}"
+                f"if [ -d {repo_dir}/.git ]; then cd {repo_dir} && "
+                f"(git -c http.sslVerify=false -c protocol.version=2 {safe_dir_cfg} pull --ff-only --no-tags || "
+                f"(git config --global --add safe.directory {repo_dir} && git -c http.sslVerify=false -c protocol.version=2 {safe_dir_cfg} pull --ff-only --no-tags)); "
+                f"else git -c http.sslVerify=false -c protocol.version=2 clone --depth 1 --single-branch --no-tags {Config.REPO_URL} {repo_dir}; fi"
+            )
+        result = await self.ssh_service.execute_command(host, username, password, cmd_prepare_repo, timeout=1800, get_pty=True)
+        if not result.get("success"):
+            if result.get("stdout"):
+                logs.append(result["stdout"])
+            if result.get("stderr"):
+                logs.append(result["stderr"])
+            return {"success": False, "logs": logs, "error": result.get("stderr") or "Failed to prepare CRR installer repo"}
+        logs.append("[OK] Repository ready for CRR configs")
+
+        check_kit = await self.ssh_service.execute_command(host, username, password, f"test -d {kit_dir}")
+        if not check_kit["success"]:
+            return {"success": False, "logs": logs, "error": f"CRR installer kit not found: {kit_dir}"}
+
+        schema_kw = crr_schema or {}
+        aai_updates = aai_updates or {}
+        file_specs = [
+            ("OFS_CRR_SCHEMA_IN.xml", "schema_creator/conf/OFS_CRR_SCHEMA_IN.xml", "OFS_CRR_SCHEMA_IN.xml",
+             lambda c: (self._patch_ofs_crr_schema_in_content(c, **schema_kw), [])),
+            ("OFSAAI_InstallConfig.xml", "OFS_AAI/conf/OFSAAI_InstallConfig.xml", "CRR OFSAAI_InstallConfig.xml",
+             lambda c: self._patch_ofsaai_install_config_content(c, updates=aai_updates)),
+            ("default.properties_RRS", "OFS_RRS/conf/default.properties", "CRR default.properties (RR_UPLOAD_MODEL)",
+             lambda c: (self._patch_ecm_default_properties_content(c, updates={"RR_UPLOAD_MODEL": rr_upload_model}), [])),
+        ]
+        changed_specs: list[str] = []
+        summary: list[str] = []
+        for repo_name, kit_rel, label, fn in file_specs:
+            r = await self._patch_crr_repo_file(
+                host, username, password, repo_dir=repo_dir, repo_name=repo_name,
+                kit_rel=kit_rel, patch_fn=fn, label=label,
+            )
+            logs.extend(r.get("logs", []))
+            if not r.get("success"):
+                return {"success": False, "logs": logs, "error": r.get("error")}
+            if r.get("changed"):
+                changed_specs.append(f"{self.CRR_REPO_FOLDER}/{repo_name}")
+            summary.append(f"{repo_name}={'UPDATED' if r.get('changed') else 'UNCHANGED'}")
+
+            dest_path = r["kit_path"]
+            await self.ssh_service.execute_command(
+                host, username, password,
+                f"if [ -f {dest_path} ]; then cp -f {dest_path} {dest_path}.backup.$(date +%Y%m%d_%H%M%S); fi",
+                get_pty=True,
+            )
+            copy_result = await self.ssh_service.execute_command(
+                host, username, password,
+                f"mkdir -p $(dirname {dest_path}) && cp -f {r['repo_path']} {dest_path} && "
+                f"chown oracle:oinstall {dest_path} && chmod 755 {dest_path}",
+                get_pty=True,
+            )
+            if not copy_result["success"]:
+                return {"success": False, "logs": logs,
+                        "error": copy_result.get("stderr") or f"Failed to copy CRR {repo_name} to kit"}
+            logs.append(f"[OK] Updated CRR kit file: {dest_path}")
+
+        logs.append("[INFO] CRR UI sync summary: " + ", ".join(summary))
+        await self.ssh_service.execute_command(
+            host, username, password, f"chown -R oracle:oinstall {kit_dir} && chmod -R 755 {kit_dir}", get_pty=True
+        )
+        if changed_specs:
+            push_result = await self._commit_and_push_repo_changes(
+                host, username, password, repo_dir=repo_dir,
+                commit_message="Update CRR installer configs from UI inputs",
+                pathspecs=sorted(changed_specs),
+            )
+            logs.extend(push_result.get("logs", []))
+        else:
+            logs.append("[INFO] CRR config push skipped: no repo config files changed")
+        return {"success": True, "logs": logs}
+
+    async def run_crr_excel_mapping_backup(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        *,
+        config_schema: str,
+        schema_password: str,
+        db_host: str,
+        db_port: int,
+        db_service: str,
+    ) -> dict:
+        """CRR step: in the CONFIG schema, CREATE TABLE EXCEL_MAPPING_MASTER_BKP AS SELECT * FROM EXCEL_MAPPING_MASTER."""
+        for label, value in (("CONFIG schema", config_schema), ("schema password", schema_password),
+                             ("DB host", db_host), ("DB service", db_service)):
+            if not str(value or "").strip():
+                return {"success": False, "logs": [], "error": f"{label} is required for the EXCEL_MAPPING_MASTER backup"}
+        if '"' in schema_password:
+            return {"success": False, "logs": [], "error": "Schema password must not contain a double quote"}
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]*", config_schema.strip()):
+            return {"success": False, "logs": [], "error": f"CONFIG schema '{config_schema}' is not a valid Oracle name"}
+
+        connect = f'{config_schema.strip()}/"{schema_password}"@//{db_host.strip()}:{int(db_port)}/{db_service.strip()}'
+        sql_script = f"""#!/bin/bash
+source /home/oracle/.profile >/dev/null 2>&1
+sqlplus -s /nolog <<'EOSQL'
+whenever sqlerror continue
+set heading off feedback on define off sqlblanklines on
+connect {connect}
+select 'CRR_LOGIN_OK' from dual;
+CREATE TABLE EXCEL_MAPPING_MASTER_BKP AS SELECT * FROM EXCEL_MAPPING_MASTER
+/
+COMMIT
+/
+select 'CRR_ROWS=' || count(*) from EXCEL_MAPPING_MASTER_BKP;
+select 'CRR_STEP_DONE' from dual;
+exit
+EOSQL
+"""
+        path = "/tmp/ofsaa_crr_excel_mapping_bkp.sh"
+        write_cmd = (
+            f"umask 077; cat > {path} << 'EOFSCRIPT'\n{sql_script}EOFSCRIPT\n"
+            f"chmod 700 {path}; id oracle >/dev/null 2>&1 && chown oracle {path}"
+        )
+        run_cmd = f"bash {path}" if username == "oracle" else f"su - oracle -c 'bash {path}'"
+        try:
+            await self.ssh_service.execute_command(host, username, password, write_cmd, timeout=60)
+            result = await self.ssh_service.execute_command(host, username, password, run_cmd, timeout=600)
+        except Exception as exc:
+            return {"success": False, "logs": [], "error": f"EXCEL_MAPPING_MASTER backup failed: {type(exc).__name__}: {exc}"}
+        finally:
+            try:
+                await self.ssh_service.execute_command(host, username, password, f"rm -f {path}", timeout=60)
+            except Exception:
+                pass
+
+        out = (result.get("stdout") or "") + "\n" + (result.get("stderr") or "")
+        ora = re.findall(r"ORA-\d+[^\n]*", out)
+        if "CRR_LOGIN_OK" not in out:
+            return {"success": False, "logs": [],
+                    "error": f"Login as {config_schema} failed: {ora[0] if ora else out.strip()[-200:]}"}
+        if "ORA-00955" in out:
+            return {"success": True, "logs": [f"[WARN] EXCEL_MAPPING_MASTER_BKP already exists in {config_schema} - keeping it"]}
+        if "ORA-00942" in out:
+            return {"success": False, "logs": [], "error": f"EXCEL_MAPPING_MASTER not found in {config_schema} (ORA-00942)"}
+        if "CRR_STEP_DONE" not in out or ora:
+            return {"success": False, "logs": [],
+                    "error": f"EXCEL_MAPPING_MASTER backup failed: {ora[0] if ora else out.strip()[-300:]}"}
+        rows = re.search(r"CRR_ROWS=(\d+)", out)
+        return {"success": True, "logs": [
+            f"[OK] Created {config_schema}.EXCEL_MAPPING_MASTER_BKP ({rows.group(1) if rows else '?'} row(s)) and committed"
+        ]}
+
+    async def run_crr_osc_schema_creator(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        on_output_callback: Optional[Callable[[str], Any]] = None,
+        on_prompt_callback: Optional[Callable[[str], Any]] = None,
+    ) -> dict:
+        """Run CRR schema creator osc.sh."""
+        osc_path = "/u01/Installation_Kit/CRR_PACK_INSTALLATION_KIT/OFS_CRR_PACK/schema_creator/bin/osc.sh"
+
+        check = await self.ssh_service.execute_command(host, username, password, f"test -x {osc_path}")
+        if not check.get("success"):
+            return {"success": False, "logs": [], "error": "CRR osc.sh not found or not executable"}
+
+        schema_creator_dir = os.path.dirname(os.path.dirname(osc_path))
+        pack_root_dir = os.path.dirname(schema_creator_dir)
+
+        verinfo_preflight_cmd = (
+            f"pack_root={shell_escape(pack_root_dir)}; "
+            "patched=0; "
+            "found=0; "
+            "while IFS= read -r vf; do "
+            "  found=1; "
+            "  if grep -Eq '^[[:space:]]*Linux_VERSION' \"$vf\"; then "
+            "    sed -i -E 's/^[[:space:]]*Linux_VERSION.*$/Linux_VERSION=7,8,9/' \"$vf\"; "
+            "  else "
+            "    echo 'Linux_VERSION=7,8,9' >> \"$vf\"; "
+            "  fi; "
+            "  patched=$((patched+1)); "
+            "  echo \"[INFO] VerInfo patched: $vf\"; "
+            "done < <(find \"$pack_root\" -type f -name 'VerInfo.txt' 2>/dev/null); "
+            "if [ \"$found\" -eq 0 ]; then "
+            "  echo '[WARN] VerInfo.txt not found under OFS_CRR_PACK'; "
+            "else "
+            "  echo \"[INFO] VerInfo files patched count: $patched\"; "
+            "fi"
+        )
+
+        osc_run_cmd = f"cd $(dirname {osc_path}) && (./osc.sh -s || ./osc.sh -S)"
+        inner_cmd = (
+            "source /home/oracle/.profile >/dev/null 2>&1; "
+            f"{verinfo_preflight_cmd}; "
+            f"script -q -c {shell_escape(osc_run_cmd)} /dev/null"
+        )
+        if username == "oracle":
+            command = f"bash -lc {shell_escape(inner_cmd)}"
+        else:
+            command = f"su - oracle -c {shell_escape('bash -lc ' + shell_escape(inner_cmd))}"
+
+        captured_lines: list[str] = []
+        pending = ""
+
+        async def _crr_osc_output_collector(text: str) -> None:
+            nonlocal pending
+            if not text:
+                return
+
+            pending += text.replace("\r", "\n")
+            parts = pending.split("\n")
+            for line in parts[:-1]:
+                cleaned = line.strip()
+                if cleaned:
+                    captured_lines.append(cleaned)
+            pending = parts[-1]
+
+            if on_output_callback is not None:
+                forwarded = on_output_callback(text)
+                if inspect.isawaitable(forwarded):
+                    await forwarded
+
+        result = await self.ssh_service.execute_interactive_command(
+            host,
+            username,
+            password,
+            command,
+            on_output_callback=_crr_osc_output_collector,
+            on_prompt_callback=on_prompt_callback,
+            timeout=3600,
+        )
+        tail = pending.strip()
+        if tail:
+            captured_lines.append(tail)
+
+        fatal_runtime_patterns = [
+            re.compile(r"Exception in thread \"main\"", re.IGNORECASE),
+            re.compile(r"NoClassDefFoundError", re.IGNORECASE),
+            re.compile(r"ClassNotFoundException", re.IGNORECASE),
+            re.compile(r"\bSP2-0306\b", re.IGNORECASE),
+            re.compile(r"\bSP2-0157\b", re.IGNORECASE),
+            re.compile(r"\bORA-01017\b", re.IGNORECASE),
+            re.compile(r"\bFAIL\b", re.IGNORECASE),
+            re.compile(r"ERROR while applying", re.IGNORECASE),
+        ]
+        runtime_fatal_lines = [
+            line for line in captured_lines if any(p.search(line) for p in fatal_runtime_patterns)
+        ]
+        if runtime_fatal_lines:
+            logs = ["[ERROR] CRR osc.sh runtime output contains fatal errors:"] + [
+                f"[OSCOUT] {line}" for line in runtime_fatal_lines[:20]
+            ]
+            return {"success": False, "logs": logs, "error": "CRR osc.sh runtime output contains fatal errors"}
+
+        logs_dir = f"{schema_creator_dir}/logs"
+        latest_log_cmd = (
+            f"log_file=$(ls -1t {logs_dir}/* 2>/dev/null | head -n 1); "
+            "if [ -z \"$log_file\" ]; then echo 'LOG_NOT_FOUND'; exit 0; fi; "
+            "echo $log_file"
+        )
+        latest_log_result = await self.ssh_service.execute_command(host, username, password, latest_log_cmd)
+        latest_log = (latest_log_result.get("stdout") or "").splitlines()[0].strip() if latest_log_result.get("stdout") else ""
+
+        if not latest_log or latest_log == "LOG_NOT_FOUND":
+            return {
+                "success": False,
+                "logs": ["[ERROR] CRR osc.sh completed but schema_creator log file was not found"],
+                "error": "CRR schema_creator log file not found",
+            }
+
+        grep_cmd = f"grep -Ein 'ERROR|FAIL' {shell_escape(latest_log)} || true"
+        grep_result = await self.ssh_service.execute_command(host, username, password, grep_cmd)
+        matches = [line.strip() for line in (grep_result.get("stdout") or "").splitlines() if line.strip()]
+
+        schema_exists_pattern = re.compile(r"(already\s+exist|already\s+exists|ora-00955|name is already used)", re.IGNORECASE)
+        schema_exists_lines = [line for line in matches if schema_exists_pattern.search(line)]
+        fatal_lines = [line for line in matches if line not in schema_exists_lines]
+
+        if schema_exists_lines:
+            logs = [f"[INFO] Checked CRR log: {latest_log}"]
+            logs.append("[WARN] CRR schema already exists. Skipping schema creation and moving to next step.")
+            logs.extend([f"[OSCLOG] {line}" for line in schema_exists_lines])
+            if fatal_lines:
+                logs.extend([f"[OSCLOG] {line}" for line in fatal_lines])
+                return {"success": False, "logs": logs, "error": "CRR osc.sh log contains non-skippable ERROR/FAIL"}
+            return {"success": True, "logs": logs}
+
+        if fatal_lines:
+            logs = [
+                f"[ERROR] CRR osc.sh log contains ERROR/FAIL in {latest_log}:"
+            ] + [f"[OSCLOG] {line}" for line in fatal_lines]
+            return {"success": False, "logs": logs, "error": "CRR osc.sh log contains ERROR/FAIL"}
+
+        if not result.get("success"):
+            return {
+                "success": False,
+                "logs": [f"[INFO] Checked CRR log: {latest_log}"],
+                "error": "CRR osc.sh failed",
+            }
+
+        return {"success": True, "logs": [f"[INFO] Checked CRR log: {latest_log}", "[OK] No Error, CRR osc.sh SUCCESS"]}
+
+    async def run_crr_setup_silent(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        on_output_callback: Optional[Callable[[str], Any]] = None,
+        on_prompt_callback: Optional[Callable[[str], Any]] = None,
+    ) -> dict:
+        """Run CRR setup.sh SILENT.
+
+        This is the pack installer OFS_CRR_PACK/bin/setup.sh (same place as the BD/ECM/SANC kits).
+        OFS_RRS/bin/setup.sh is an internal script the pack installer calls with "WP"; it exits 23
+        immediately when given anything else, so it must not be run directly.
+        """
+        setup_path = "/u01/Installation_Kit/CRR_PACK_INSTALLATION_KIT/OFS_CRR_PACK/bin/setup.sh"
+
+        check = await self.ssh_service.execute_command(host, username, password, f"test -x {setup_path}")
+        if not check.get("success"):
+            return {"success": False, "logs": [], "error": "CRR setup.sh not found or not executable"}
+
+        inner_cmd = (
+            "source /home/oracle/.profile >/dev/null 2>&1; "
+            f"cd $(dirname {setup_path}) && "
+            "./setup.sh SILENT"
+        )
+        if username == "oracle":
+            command = f"bash -lc {shell_escape(inner_cmd)}"
+        else:
+            command = f"su - oracle -c {shell_escape('bash -lc ' + shell_escape(inner_cmd))}"
+
+        captured_lines: list[str] = []
+        pending_buf = ""
+
+        async def _crr_setup_output_collector(text: str) -> None:
+            nonlocal pending_buf
+            if not text:
+                return
+            pending_buf += text.replace("\r", "\n")
+            parts = pending_buf.split("\n")
+            for line in parts[:-1]:
+                cleaned = line.strip()
+                if cleaned:
+                    captured_lines.append(cleaned)
+            pending_buf = parts[-1]
+            if on_output_callback is not None:
+                forwarded = on_output_callback(text)
+                if inspect.isawaitable(forwarded):
+                    await forwarded
+
+        result = await self.ssh_service.execute_interactive_command(
+            host,
+            username,
+            password,
+            command,
+            on_output_callback=_crr_setup_output_collector,
+            on_prompt_callback=on_prompt_callback,
+            timeout=36000,
+        )
+        tail = pending_buf.strip()
+        if tail:
+            captured_lines.append(tail)
+
+        # The CRR pack installer writes Pack_Log.log; other packs write Pack_Install.log. Use whichever is newest.
+        pack_log_dir = "/u01/Installation_Kit/CRR_PACK_INSTALLATION_KIT/OFS_CRR_PACK/logs"
+        pack_log_path = f"{pack_log_dir}/Pack_Install.log or Pack_Log.log"
+        summary_cmd = (
+            f"log=$(ls -1t {pack_log_dir}/Pack_Install.log {pack_log_dir}/Pack_Log.log 2>/dev/null | head -n 1); "
+            "if [ -n \"$log\" ] && [ -f \"$log\" ]; then "
+            "tail -80 \"$log\"; "
+            "else "
+            "echo \"FILE_NOT_FOUND\"; "
+            "fi"
+        )
+        summary_result = await self.ssh_service.execute_command(host, username, password, summary_cmd)
+        summary_out = (summary_result.get("stdout") or "").strip()
+
+        summary_logs: list[str] = []
+        if not summary_out or summary_out == "FILE_NOT_FOUND":
+            summary_logs.append(f"[WARN] CRR Pack_Install.log not found at: {pack_log_path}")
+        else:
+            summary_logs = ["", f"--- CRR Pack_Install.log ({pack_log_path}) ---"] + summary_out.splitlines()
+        setup_fatal_patterns = [
+            re.compile(r"Installation terminated", re.IGNORECASE),
+            re.compile(r"Pre-?Check failed", re.IGNORECASE),
+            re.compile(r"APP Pre-?Check failed", re.IGNORECASE),
+            re.compile(r"Installation\s+failed", re.IGNORECASE),
+            re.compile(r"Exception in thread", re.IGNORECASE),
+            re.compile(r"NoClassDefFoundError", re.IGNORECASE),
+            re.compile(r"ClassNotFoundException", re.IGNORECASE),
+        ]
+        fatal_output_lines = [
+            line for line in captured_lines if any(p.search(line) for p in setup_fatal_patterns)
+        ]
+        if not result.get("success") or fatal_output_lines:
+            error_detail = "CRR setup.sh SILENT failed"
+            if fatal_output_lines:
+                error_detail = f"CRR setup.sh SILENT application failure detected: {fatal_output_lines[0][:120]}"
+            error_logs: list[str] = []
+            if fatal_output_lines:
+                error_logs = ["[ERROR] CRR setup.sh output contains fatal errors:"] + [
+                    f"[SETUP] {line}" for line in fatal_output_lines[:10]
+                ]
+            return {"success": False, "logs": error_logs + summary_logs, "error": error_detail}
+
+        logs = [f"[OK] CRR setup.sh SILENT completed from {setup_path}"] + summary_logs
+        return {"success": True, "logs": logs}
+
+
     # ============== DATABASE PRIVILEGES ==============
 
     @staticmethod

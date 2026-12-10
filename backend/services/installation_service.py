@@ -683,6 +683,26 @@ class InstallationService:
         """Run SANC setup.sh SILENT."""
         return await self.installer.run_sanc_setup_silent(host, username, password, **kwargs)
 
+    # ============== CRR MODULE METHODS ==============
+
+    async def download_and_extract_crr_installer(self, host: str, username: str, password: str) -> dict:
+        return await self.installer.download_and_extract_crr_installer(host, username, password)
+
+    async def set_crr_permissions(self, host: str, username: str, password: str) -> dict:
+        return await self.installer.set_crr_permissions(host, username, password)
+
+    async def apply_crr_config_files(self, host: str, username: str, password: str, **kwargs) -> dict:
+        return await self.installer.apply_crr_config_files_from_repo(host, username, password, **kwargs)
+
+    async def run_crr_osc_schema_creator(self, host: str, username: str, password: str, **kwargs) -> dict:
+        return await self.installer.run_crr_osc_schema_creator(host, username, password, **kwargs)
+
+    async def run_crr_excel_mapping_backup(self, host: str, username: str, password: str, **kwargs) -> dict:
+        return await self.installer.run_crr_excel_mapping_backup(host, username, password, **kwargs)
+
+    async def run_crr_setup_silent(self, host: str, username: str, password: str, **kwargs) -> dict:
+        return await self.installer.run_crr_setup_silent(host, username, password, **kwargs)
+
     # ============== EAR CREATION & EXPLODING METHODS ==============
 
     async def deploy_fichome(

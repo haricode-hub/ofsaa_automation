@@ -20,6 +20,8 @@ import { EcmPackPage } from '@/components/EcmPackPage'
 import { EcmFormData } from '@/components/EcmPackForm'
 import { SancPackPage } from '@/components/SancPackPage'
 import { SancFormData } from '@/components/SancPackForm'
+import { CrrPackPage } from '@/components/CrrPackPage'
+import { CrrFormData } from '@/components/CrrPackForm'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { FormWorkspace } from '@/components/layout/form-workspace'
@@ -111,6 +113,8 @@ interface InstallationData {
   aai_sftp_user_id: string
   // SANC module flag
   install_sanc: boolean
+  // CRR module flag
+  install_crr: boolean
   
   installation_mode: 'fresh' | 'addon' | 'force_reinstall'
   force_reinstall_bd: boolean
@@ -268,6 +272,8 @@ export function InstallationForm() {
     aai_sftp_user_id: 'oracle',
     // SANC defaults
     install_sanc: false,
+    // CRR defaults
+    install_crr: false,
     installation_mode: 'fresh',
     force_reinstall_bd: false,
     install_bdpack: false,
@@ -292,6 +298,8 @@ export function InstallationForm() {
   const [ecmSubmitError, setEcmSubmitError] = useState('')
   const [sancConfig, setSancConfig] = useState<SancFormData | null>(null)
   const [isSancValid, setIsSancValid] = useState(true)
+  const [crrConfig, setCrrConfig] = useState<CrrFormData | null>(null)
+  const [isCrrValid, setIsCrrValid] = useState(true)
   const [hydrated, setHydrated] = useState(false)
   const [formErrors, setFormErrors] = useState<Record<string, string>>({})
   const [submitted, setSubmitted] = useState(false)
@@ -302,7 +310,7 @@ export function InstallationForm() {
 
     if (formData.installation_mode === 'addon') {
       if (formData.install_bdpack) errs.installation_mode = 'Addon mode cannot run BD Pack.'
-      if (!formData.install_ecm && !formData.install_sanc) errs.module_selection = 'Addon mode requires ECM and/or SANC.'
+      if (!formData.install_ecm && !formData.install_sanc && !formData.install_crr) errs.module_selection = 'Addon mode requires ECM, SANC and/or CRR.'
     }
 
     if (formData.installation_mode === 'force_reinstall') {
@@ -318,7 +326,7 @@ export function InstallationForm() {
     if (!formData.oracle_sid.trim()) errs.oracle_sid = 'Oracle Service Name is required'
 
     // DB SYS password & JDBC service when backup/restore may be needed
-    const dbNeeded = formData.install_bdpack || formData.install_ecm || formData.install_sanc
+    const dbNeeded = formData.install_bdpack || formData.install_ecm || formData.install_sanc || formData.install_crr
     if (dbNeeded) {
       if (!formData.db_sys_password.trim()) errs.db_sys_password = 'DB SYS Password is required for backup/restore'
       if (!formData.schema_jdbc_service.trim()) errs.schema_jdbc_service = 'JDBC Service Name is required'
@@ -350,6 +358,7 @@ export function InstallationForm() {
         formData?: Partial<InstallationData>
         ecmConfig?: EcmFormData | null
         sancConfig?: SancFormData | null
+        crrConfig?: CrrFormData | null
       }
       if (parsed.formData) {
         setFormData(prev => normalizeInstallationState({ ...prev, ...parsed.formData }))
@@ -359,6 +368,9 @@ export function InstallationForm() {
       }
       if (parsed.sancConfig !== undefined) {
         setSancConfig(parsed.sancConfig)
+      }
+      if (parsed.crrConfig !== undefined) {
+        setCrrConfig(parsed.crrConfig)
       }
     } catch {
       // Ignore local storage parse errors
@@ -375,16 +387,22 @@ export function InstallationForm() {
           formData,
           ecmConfig,
           sancConfig,
+          crrConfig,
         })
       )
     } catch {
       // Ignore local storage write errors
     }
-  }, [formData, ecmConfig, sancConfig, hydrated])
+  }, [formData, ecmConfig, sancConfig, crrConfig, hydrated])
 
   const handleEcmChange = useCallback((data: EcmFormData, valid: boolean) => {
     setEcmConfig(data)
     setIsEcmValid(valid)
+  }, [])
+
+  const handleCrrChange = useCallback((data: CrrFormData, valid: boolean) => {
+    setCrrConfig(data)
+    setIsCrrValid(valid)
   }, [])
 
   const handleSancChange = useCallback((data: SancFormData, valid: boolean) => {
@@ -407,6 +425,12 @@ export function InstallationForm() {
     if (formData.install_ecm && (!ecmConfig || !isEcmValid)) {
       setStatus('error')
       setEcmSubmitError('ECM review is blocked by validation errors. Fix ECM fields before deployment.')
+      return
+    }
+
+    if (formData.install_crr && (!crrConfig || !isCrrValid)) {
+      setStatus('error')
+      setEcmSubmitError('CRR review is blocked by validation errors. Fix CRR fields before deployment.')
       return
     }
 
@@ -501,6 +525,7 @@ export function InstallationForm() {
           install_bdpack: formData.install_bdpack,
           install_ecm: formData.install_ecm,
           install_sanc: formData.install_sanc,
+          install_crr: formData.install_crr,
           db_sys_password: formData.db_sys_password || null,
           backup_schema_atomic: formData.backup_schema_atomic || null,
           backup_schema_config: formData.backup_schema_config || null,
@@ -617,6 +642,23 @@ export function InstallationForm() {
             sanc_aai_weblogic_domain_home: sancConfig.aai_weblogic_domain_home,
             sanc_aai_ftspshare_path: sancConfig.aai_ftspshare_path,
             sanc_aai_sftp_user_id: sancConfig.aai_sftp_user_id
+          } : {}),
+          // Flatten CRR config fields for backend
+          ...(formData.install_crr && crrConfig ? {
+            crr_schema_jdbc_host: crrConfig.jdbc_host,
+            crr_schema_jdbc_port: crrConfig.jdbc_port ? Number(crrConfig.jdbc_port) : 1521,
+            crr_schema_jdbc_service: crrConfig.jdbc_service,
+            crr_schema_host: crrConfig.hostname || formData.host,
+            crr_schema_setup_env: crrConfig.setupInfoName,
+            crr_schema_is_tcps: crrConfig.isTcps || 'FALSE',
+            crr_schema_prefix_schema_name: crrConfig.prefixSchemaName,
+            crr_schema_apply_same_for_all: crrConfig.applySameForAll,
+            crr_schema_default_password: crrConfig.schemaPassword,
+            crr_schema_datafile_dir: crrConfig.datafileDir,
+            crr_schema_tablespace_autoextend: crrConfig.tablespaceAutoextend || null,
+            crr_schema_config_schema_name: crrConfig.configSchemaName,
+            crr_schema_atomic_schema_name: crrConfig.atomicSchemaName,
+            crr_rr_upload_model: crrConfig.rrUploadModel
           } : {})
         })
       })
@@ -715,7 +757,7 @@ export function InstallationForm() {
     }))
   }
 
-  const toggleModuleSelection = (field: 'install_bdpack' | 'install_ecm' | 'install_sanc') => {
+  const toggleModuleSelection = (field: 'install_bdpack' | 'install_ecm' | 'install_sanc' | 'install_crr') => {
     setFormErrors(prev => {
       const next = { ...prev }
       delete next.installation_mode
@@ -762,7 +804,7 @@ export function InstallationForm() {
         id: 'section-mode',
         label: 'Installation Mode',
         status:
-          formData.installation_mode && (formData.install_bdpack || formData.install_ecm || formData.install_sanc)
+          formData.installation_mode && (formData.install_bdpack || formData.install_ecm || formData.install_sanc || formData.install_crr)
             ? 'complete'
             : 'idle',
       },
@@ -799,6 +841,12 @@ export function InstallationForm() {
         { id: 'section-sanc-ofsaai', label: 'SANC InstallConfig' }
       )
     }
+    if (formData.install_crr) {
+      list.push(
+        { id: 'section-crr-schema', label: 'CRR Schema (Schema IN)', status: isCrrValid ? 'complete' : 'error' },
+        { id: 'section-crr-properties', label: 'CRR default.properties' }
+      )
+    }
 
     list.push({
       id: 'section-review',
@@ -825,7 +873,7 @@ export function InstallationForm() {
     {
       label: 'Modules',
       value:
-        [formData.install_bdpack && 'BD', formData.install_ecm && 'ECM', formData.install_sanc && 'SANC']
+        [formData.install_bdpack && 'BD', formData.install_ecm && 'ECM', formData.install_sanc && 'SANC', formData.install_crr && 'CRR']
           .filter(Boolean)
           .join(', ') || 'None',
     },
@@ -892,7 +940,7 @@ export function InstallationForm() {
             </div>
             <div className="rounded-lg border border-primary/25 bg-primary/5 px-4 py-3 text-sm text-foreground">
               <div className="font-semibold text-primary">Choose the mode based on the current target state.</div>
-              <div className="mt-1 text-xs text-muted-foreground">Use Fresh for first-time BD-led installs. Use Addon when BD already exists and you only want ECM and/or SANC. Use Force reinstall only when you intentionally want to rerun BD on an existing environment.</div>
+              <div className="mt-1 text-xs text-muted-foreground">Use Fresh for first-time BD-led installs. Use Addon when BD already exists and you only want ECM, SANC and/or CRR. Use Force reinstall only when you intentionally want to rerun BD on an existing environment.</div>
             </div>
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
               <label className={`flex items-start gap-3 rounded-lg border px-4 py-3 text-sm cursor-pointer transition-colors ${formData.installation_mode === 'fresh' ? 'border-primary/40 bg-primary/5 text-foreground' : 'border-border bg-card/60 text-foreground'}`}>
@@ -918,7 +966,7 @@ export function InstallationForm() {
                 />
                 <span>
                   <span className="block font-semibold">Addon mode</span>
-                  <span className="block text-xs text-muted-foreground">BD is blocked. Only ECM and/or SANC can run.</span>
+                  <span className="block text-xs text-muted-foreground">BD is blocked. Only ECM, SANC and/or CRR can run.</span>
                 </span>
               </label>
               <label className={`flex items-start gap-3 rounded-lg border px-4 py-3 text-sm cursor-pointer transition-colors ${formData.installation_mode === 'force_reinstall' ? 'border-primary/40 bg-primary/5 text-foreground' : 'border-border bg-card/60 text-foreground'}`}>
@@ -960,6 +1008,10 @@ export function InstallationForm() {
             <label className="inline-flex items-center gap-2 text-sm text-foreground cursor-pointer">
               <input type="checkbox" checked={formData.install_sanc} onChange={() => toggleModuleSelection('install_sanc')} className="accent-primary h-4 w-4" />
               SANC
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-foreground cursor-pointer">
+              <input type="checkbox" checked={formData.install_crr} onChange={() => toggleModuleSelection('install_crr')} className="accent-primary h-4 w-4" />
+              CRR
             </label>
           </div>
           {formData.installation_mode === 'force_reinstall' && (
@@ -1104,7 +1156,7 @@ export function InstallationForm() {
                     />
                   </div>
                 </div>
-                <p className="text-[10px] text-muted-foreground mt-2">Used exclusively for expdp/impdp backup and restore operations across all modules (BD, ECM, SANC). Schema accounts are unlocked after restore using the Default Schema Password above.</p>
+                <p className="text-[10px] text-muted-foreground mt-2">Used exclusively for expdp/impdp backup and restore operations across all modules (BD, ECM, SANC, CRR). Schema accounts are unlocked after restore using the Default Schema Password above.</p>
               </div>
 
               <div className="space-y-2">
@@ -1943,6 +1995,24 @@ export function InstallationForm() {
             aai_sftp_user_id: formData.aai_sftp_user_id
           }}
           onChange={handleSancChange}
+        />
+        )}
+
+        {/* CRR Pack Configuration */}
+        {formData.install_crr && (
+        <CrrPackPage
+          enabled={formData.install_crr}
+          submitted={submitted}
+          host={formData.host}
+          configSchemaName={formData.schema_config_schema_name}
+          atomicSchemaName={formData.schema_atomic_schema_name}
+          schemaDatafileDir={formData.schema_datafile_dir}
+          bdSchemaPassword={formData.schema_default_password}
+          bdJdbcPort={formData.schema_jdbc_port}
+          dbHost={formData.aai_dbserver_ip || formData.schema_jdbc_host}
+          dbService={formData.aai_oracle_service_name || formData.schema_jdbc_service}
+          initialData={crrConfig}
+          onChange={handleCrrChange}
         />
         )}
 

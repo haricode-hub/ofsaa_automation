@@ -15,7 +15,7 @@ type StatusPayload = {
   status: StatusType
   step?: string
   progress?: number
-  module?: 'BD_PACK' | 'ECM_PACK' | 'SANC_PACK' | 'EAR_CREATION' | 'DATASOURCE_CREATION' | 'BACKUP' | 'RESTORE' | 'UPGRADE' | 'UPGRADE_AAI'
+  module?: 'BD_PACK' | 'ECM_PACK' | 'SANC_PACK' | 'CRR_PACK' | 'EAR_CREATION' | 'DATASOURCE_CREATION' | 'BACKUP' | 'RESTORE' | 'UPGRADE' | 'UPGRADE_AAI'
 }
 
 const BD_PACK_STEPS = [
@@ -45,6 +45,15 @@ const SANC_PACK_STEPS = [
   'Applying SANC configuration files',
   'Running SANC schema creator (osc.sh)',
   'Running SANC setup (setup.sh SILENT)'
+]
+
+const CRR_PACK_STEPS = [
+  'Downloading and extracting CRR installer kit',
+  'Setting CRR kit permissions',
+  'Applying CRR configuration files',
+  'Running CRR schema creator (osc.sh)',
+  'Backing up EXCEL_MAPPING_MASTER in CONFIG schema',
+  'Running CRR setup (setup.sh SILENT)'
 ]
 
 const EAR_CREATION_STEPS = [
@@ -163,7 +172,7 @@ export default function LogsPage() {
   const [outputLines, setOutputLines] = useState<string[]>([])
   const [autoFollowOutput, setAutoFollowOutput] = useState(true)
   const [redirectCountdown, setRedirectCountdown] = useState<number>(redirectDelaySec)
-  const [currentModule, setCurrentModule] = useState<'BD_PACK' | 'ECM_PACK' | 'SANC_PACK' | 'EAR_CREATION' | 'DATASOURCE_CREATION' | 'BACKUP' | 'RESTORE' | 'UPGRADE' | 'UPGRADE_AAI'>('BD_PACK')
+  const [currentModule, setCurrentModule] = useState<'BD_PACK' | 'ECM_PACK' | 'SANC_PACK' | 'CRR_PACK' | 'EAR_CREATION' | 'DATASOURCE_CREATION' | 'BACKUP' | 'RESTORE' | 'UPGRADE' | 'UPGRADE_AAI'>('BD_PACK')
   const [dynamicDsSteps, setDynamicDsSteps] = useState<string[]>([...DATASOURCE_CREATION_STEPS])
   const [dynamicEarSteps, setDynamicEarSteps] = useState<string[]>([...EAR_CREATION_STEPS])
   const [dynamicBackupSteps, setDynamicBackupSteps] = useState<string[]>([...BACKUP_STEPS])
@@ -183,6 +192,7 @@ export default function LogsPage() {
   const activeSteps = useMemo(() => {
     if (currentModule === 'ECM_PACK') return ECM_PACK_STEPS
     if (currentModule === 'SANC_PACK') return SANC_PACK_STEPS
+    if (currentModule === 'CRR_PACK') return CRR_PACK_STEPS
     if (currentModule === 'EAR_CREATION') return dynamicEarSteps
     if (currentModule === 'DATASOURCE_CREATION') return dynamicDsSteps
     if (currentModule === 'BACKUP') return dynamicBackupSteps
@@ -208,6 +218,7 @@ export default function LogsPage() {
   const moduleLabel = useMemo(() => {
     if (currentModule === 'ECM_PACK') return 'ECM Pack'
     if (currentModule === 'SANC_PACK') return 'SANC Pack'
+    if (currentModule === 'CRR_PACK') return 'CRR Pack'
     if (currentModule === 'EAR_CREATION') return 'Deployment'
     if (currentModule === 'DATASOURCE_CREATION') return 'Datasource Creation'
     if (currentModule === 'BACKUP') return 'Backup'
@@ -316,6 +327,8 @@ export default function LogsPage() {
           } else if (data?.step) {
             if (EAR_CREATION_STEPS.some(s => s === data.step)) {
               setCurrentModule('EAR_CREATION')
+            } else if (CRR_PACK_STEPS.some(s => s === data.step) || data.step.toLowerCase().includes('crr')) {
+              setCurrentModule('CRR_PACK')
             } else if (data.step.toLowerCase().includes('sanc')) {
               setCurrentModule('SANC_PACK')
             } else if (SANC_PACK_STEPS.some(s => s === data.step)) {

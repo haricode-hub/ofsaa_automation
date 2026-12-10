@@ -21,7 +21,7 @@ class BackupParams:
 
     Fields
     ------
-    tag            : "BD" | "ECM" | "SANC"
+    tag            : "BD" | "ECM" | "SANC" | "CRR"
     db_service     : Oracle PDB / service name (from UI)
     schema_atomic  : ATOMIC schema name (e.g. OFSATOMIC1)
     schema_config  : CONFIG schema name (e.g. OFSCONFIG1)
@@ -73,7 +73,7 @@ def build_backup_params(request: Any, tag: str) -> BackupParams:
     are resolved.  All callers (router, governor, recovery) must use this
     function instead of reading request fields directly.
     """
-    if tag not in ("BD", "ECM", "SANC"):
+    if tag not in ("BD", "ECM", "SANC", "CRR"):
         raise ValueError(f"Unsupported backup tag: {tag!r}")
 
     # All modules use the dedicated backup fields from the Main Configuration section.

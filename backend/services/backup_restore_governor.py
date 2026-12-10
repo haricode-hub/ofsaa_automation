@@ -36,7 +36,72 @@ class BackupRestoreGovernorService:
                 return "ECM"
             return "BD"
 
+        if module_name == "CRR":
+            # CRR gates on the newest earlier state: SANC, else ECM, else BD.
+            if getattr(request, "installation_mode", "fresh") == "force_reinstall":
+                return "BD"
+            for tag, flag in (("SANC", "install_sanc"), ("ECM", "install_ecm")):
+                manifest = await self.manifests.load_latest_manifest(self.db_target(request), request.host, tag)
+                if manifest or getattr(request, flag, False):
+                    return tag
+            return "BD"
+
         raise ValueError(f"Unsupported module for backup gating: {module_name}")
+
+    async def _adopt_legacy_backup(self, request, tag: str, log) -> Optional[dict[str, Any]]:
+        """Backups taken before manifests existed: OFSAA_BKP_<tag>_*.tar.gz on the app server plus
+        restore_metadata_<tag>_<ts>.sql / ofs_<tag>_bkp_<ts>_*.dmp on the DB server.
+
+        If both halves exist, record a manifest for them (so later runs find it normally) and return it.
+        """
+        params = build_backup_params(request, tag)
+        ssh = self.recovery.ssh_service
+        app = await ssh.execute_command(
+            params.app_host, params.app_username, params.app_password,
+            f"ls -1t /u01/OFSAA_BKP_{tag}_*.tar.gz 2>/dev/null | head -1",
+        )
+        app_path = (app.get("stdout") or "").strip().splitlines()[0].strip() if (app.get("stdout") or "").strip() else ""
+        db = await ssh.execute_command(
+            params.effective_db_host, params.effective_db_username, params.effective_db_password,
+            f"ls -1 /u01/backup/ofsaa/restore_metadata_{tag}_*.sql 2>/dev/null | sort -r | head -1",
+        )
+        meta_path = (db.get("stdout") or "").strip().splitlines()[0].strip() if (db.get("stdout") or "").strip() else ""
+        if not app_path or not meta_path:
+            return None
+        ts = meta_path.rsplit(f"restore_metadata_{tag}_", 1)[-1][: -len(".sql")]
+        await log(f"[BACKUP-GOVERNOR] Found existing {tag} backup without a manifest: {app_path} + {meta_path}")
+        manifest = self.manifests.build_manifest(
+            app_host=params.app_host,
+            db_host=params.effective_db_host,
+            tag=tag,
+            db_service=params.db_service,
+            schemas=params.schemas,
+            app_backup_path=app_path,
+            dump_prefix=f"ofs_{tag}_bkp_{ts}",
+            dump_timestamp=ts,
+            metadata_path=meta_path,
+        )
+        # Check before recording, so a half-finished backup is never adopted.
+        validation = await self.manifests.validate_manifest(
+            manifest,
+            ssh_service=ssh,
+            app_ssh_host=params.app_host, app_ssh_username=params.app_username, app_ssh_password=params.app_password,
+            db_ssh_host=params.effective_db_host, db_ssh_username=params.effective_db_username,
+            db_ssh_password=params.effective_db_password,
+            expected_tag=tag,
+        )
+        for entry in validation.get("logs", []):
+            await log(entry)
+        if not validation.get("valid"):
+            return None
+        try:
+            manifest["manifest_path"] = await self.manifests.write_manifest(self.db_target(request), request.host, tag, manifest)
+            manifest["manifest_path"] = f"{self.db_target(request).host}:{manifest['manifest_path']}"
+        except Exception as exc:
+            await log(f"[BACKUP-GOVERNOR] Could not record manifest for existing {tag} backup: {exc}")
+            return None
+        await log(f"[BACKUP-GOVERNOR] Recorded existing {tag} backup: {manifest['manifest_path']}")
+        return manifest
 
     async def select_restore_manifest(
         self,
@@ -83,6 +148,7 @@ class BackupRestoreGovernorService:
         request,
         module_name: str,
         on_log: Optional[Callable[[str], Awaitable[None]]] = None,
+        on_step: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> dict[str, Any]:
         logs: list[str] = []
 
@@ -91,8 +157,46 @@ class BackupRestoreGovernorService:
             if on_log is not None:
                 await on_log(message)
 
+        async def step(message: str) -> None:
+            if on_step is not None:
+                await on_step(message)
+
         backup_tag = await self._gate_tag_for_module(request, module_name)
         params = build_backup_params(request, backup_tag)
+
+        # CRR: any verified earlier-state backup is enough (SANC, else ECM, else BD).
+        if module_name == "CRR" and getattr(request, "installation_mode", "fresh") != "force_reinstall":
+            for cand in ("SANC", "ECM", "BD"):
+                cand_manifest = await self.manifests.load_latest_manifest(self.db_target(request), request.host, cand)
+                if not cand_manifest:
+                    cand_manifest = await self._adopt_legacy_backup(request, cand, log)
+                if not cand_manifest:
+                    continue
+                cand_params = build_backup_params(request, cand)
+                await log(f"[BACKUP-GOVERNOR] Found latest {cand} manifest: {cand_manifest.get('manifest_path', 'unknown path')}")
+                cand_validation = await self.manifests.validate_manifest(
+                    cand_manifest,
+                    ssh_service=self.recovery.ssh_service,
+                    app_ssh_host=cand_params.app_host,
+                    app_ssh_username=cand_params.app_username,
+                    app_ssh_password=cand_params.app_password,
+                    db_ssh_host=cand_params.effective_db_host,
+                    db_ssh_username=cand_params.effective_db_username,
+                    db_ssh_password=cand_params.effective_db_password,
+                    expected_tag=cand,
+                )
+                for entry in cand_validation.get("logs", []):
+                    await log(entry)
+                if cand_validation.get("valid"):
+                    await log(f"[BACKUP-GOVERNOR] Reusing verified {cand} backup before CRR")
+                    return {
+                        "success": True,
+                        "logs": logs,
+                        "decision": "backup_reused",
+                        "backup_tag": cand,
+                        "manifest_path": cand_manifest.get("manifest_path"),
+                    }
+            await log("[BACKUP-GOVERNOR] No verified SANC, ECM or BD backup found.")
 
         if not params.db_service:
             await log(f"[BACKUP-GOVERNOR] Cannot validate {backup_tag} backup: DB service is missing")
@@ -131,6 +235,7 @@ class BackupRestoreGovernorService:
             await log("[BACKUP-GOVERNOR] Cannot create backup: db_sys_password is missing")
             return {"success": False, "logs": logs, "error": "db_sys_password missing for backup creation"}
 
+        await step(f"Taking application backup (tar) [{backup_tag}]")
         app_result = await self.recovery.backup_application(
             params.app_host,
             params.app_username,
@@ -142,6 +247,7 @@ class BackupRestoreGovernorService:
         if not app_result.get("success"):
             return {"success": False, "logs": logs, "error": app_result.get("error") or "Application backup failed"}
 
+        await step(f"Taking DB schema backup [{backup_tag}]")
         db_result = await self.recovery.backup_db_schemas(
             params.app_host,
             params.app_username,

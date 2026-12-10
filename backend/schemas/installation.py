@@ -107,6 +107,25 @@ class InstallationRequest(BaseModel):
         description="Explicit confirmation required before rerunning BD in force_reinstall mode",
     )
     install_sanc: Optional[bool] = Field(default=None, description="Install SANC module")
+    install_crr: Optional[bool] = Field(default=None, description="Install CRR (OFS_CRR_PACK) module")
+
+    # ============== CRR MODULE FIELDS ==============
+    # OFS_CRR_SCHEMA_IN.xml fields (OFSAAI_InstallConfig.xml reuses the aai_* fields)
+    crr_schema_jdbc_host: Optional[str] = Field(default=None, description="CRR DB host for JDBC_URL")
+    crr_schema_jdbc_port: Optional[int] = Field(default=1521, description="CRR DB port for JDBC_URL")
+    crr_schema_jdbc_service: Optional[str] = Field(default=None, description="CRR DB service name for JDBC_URL")
+    crr_schema_host: Optional[str] = Field(default=None, description="CRR application hostname")
+    crr_schema_setup_env: Optional[str] = Field(default="DEV", description="CRR SETUPINFO NAME")
+    crr_schema_is_tcps: Optional[str] = Field(default="FALSE", description="CRR IS_TCPS (TRUE/FALSE)")
+    crr_schema_prefix_schema_name: Optional[str] = Field(default="N", description="CRR SETUPINFO PREFIX_SCHEMA_NAME (Y/N)")
+    crr_schema_apply_same_for_all: Optional[str] = Field(default="Y", description="CRR PASSWORD APPLYSAMEFORALL (Y/N)")
+    crr_schema_default_password: Optional[str] = Field(default=None, description="CRR schema password")
+    crr_schema_datafile_dir: Optional[str] = Field(default=None, description="CRR datafile directory base path")
+    crr_schema_tablespace_autoextend: Optional[str] = Field(default=None, description="CRR TABLESPACE AUTOEXTEND (ON/OFF); empty keeps the XML value")
+    crr_schema_config_schema_name: Optional[str] = Field(default=None, description="CRR CONFIG schema name")
+    crr_schema_atomic_schema_name: Optional[str] = Field(default=None, description="CRR ATOMIC schema name")
+    # OFS_RRS default.properties
+    crr_rr_upload_model: Optional[str] = Field(default="1", description="CRR RR_UPLOAD_MODEL")
 
     # Module selection flags
     install_bdpack: bool = Field(default=False, description="Install BD Pack module")
@@ -146,9 +165,9 @@ class InstallationRequest(BaseModel):
     def validate_installation_mode_rules(self):
         if self.installation_mode == "addon":
             if self.install_bdpack:
-                raise ValueError("Addon mode cannot run BD Pack. Select ECM and/or SANC only.")
-            if not (self.install_ecm or self.install_sanc):
-                raise ValueError("Addon mode requires ECM and/or SANC to be selected.")
+                raise ValueError("Addon mode cannot run BD Pack. Select ECM, SANC and/or CRR only.")
+            if not (self.install_ecm or self.install_sanc or self.install_crr):
+                raise ValueError("Addon mode requires ECM, SANC and/or CRR to be selected.")
 
         if self.installation_mode == "force_reinstall":
             if not self.install_bdpack:
