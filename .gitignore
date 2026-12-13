@@ -178,3 +178,8 @@ backup_manifests/
 
 # The log viewer page lives in a folder called logs/; it is source code
 !/frontend/src/app/logs/
+
+# standalone DB scripts hold credentials
+backend/scripts/db_backup.py
+backend/scripts/db_restore.py
+standalone_db_tools/
