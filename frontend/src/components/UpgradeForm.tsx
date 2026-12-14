@@ -29,6 +29,9 @@ export interface UpgradeFormData {
   username: string
   password: string
 
+  crr_base_installed: boolean
+  skip_patch_order_check: boolean
+
   patch_type: PatchType
   patch_installer_script: string
   fic_app_home: string
@@ -85,6 +88,9 @@ const DEFAULT_DATA: UpgradeFormData = {
   host: '',
   username: 'root',
   password: '',
+
+  crr_base_installed: false,
+  skip_patch_order_check: false,
 
   patch_type: 'bd_patch',
   patch_installer_script: 'OFSAAIUpdate.sh',
@@ -237,6 +243,44 @@ const PATCH_PRESETS: PatchPreset[] = [
   },
 ]
 
+const CRR_KIT_ROOT = '/u01/Installation_Kit/CRR_PACK_INSTALLATION_KIT/OFS_CRR_PACK'
+const CRR_SCHEMA_OUTPUT = `${CRR_KIT_ROOT}/schema_creator/OFS_CRR_SCHEMA_OUTPUT.xml`
+
+const bdPreset = (patch_id: string, version: string) => ({
+  key: patch_id,
+  version,
+  patch_type: 'bd_patch' as const,
+  patch_id,
+  patch_zip_name: `p${patch_id}_81200_Generic.zip`,
+  kit_root: BD_KIT_ROOT,
+  schema_output_path: BD_SCHEMA_OUTPUT,
+  patch_type_label: 'BD Patch (install.sh)',
+  // Write only the variables in the patch's own PatchConfig.xml.
+  patch_config_template_only: true,
+})
+
+const crrPreset = (patch_id: string, version: string) => ({
+  ...bdPreset(patch_id, version),
+  kit_root: CRR_KIT_ROOT,
+  schema_output_path: CRR_SCHEMA_OUTPUT,
+  patch_type_label: 'CRR Patch (install.sh)',
+})
+
+const existingPreset = (patchId: string) => PATCH_PRESETS.find((p) => p.patch_id === patchId) as PatchPreset
+
+// Order when the CRR base is installed (no 37538920). Keep in step with backend/services/patch_order.py.
+const CRR_PATCH_PRESETS: PatchPreset[] = [
+  bdPreset('38708811', 'BD Prescript'),
+  bdPreset('37515870', 'BD 8.1.2.0.22 CRR'),
+  existingPreset('36420089'),
+  existingPreset('37025880'),
+  existingPreset('37013828'),
+  existingPreset('37586943'),
+  crrPreset('37529329', 'CRR 8.1.2.0.2'),
+  crrPreset('37529337', 'CRR 8.1.2.0.3'),
+  crrPreset('37344204', 'CRR 8.1.2.9.0'),
+].map((preset, index) => ({ ...preset, title: `Patch ${index + 1}` }))
+
 const BACKUP_REQUIRED_FIELDS: Array<[keyof UpgradeFormData, string]> = [
   ['db_ssh_host', 'DB SSH host'],
   ['db_ssh_username', 'DB SSH username'],
@@ -285,12 +329,17 @@ export function UpgradeForm() {
 
   const isAai = formData.patch_type === 'aai_ml_patch'
 
-  const applyPreset = (preset: PatchPreset) => {
+  const presets = formData.crr_base_installed ? CRR_PATCH_PRESETS : PATCH_PRESETS
+
+  // The zip name GitLab actually has for this patch wins over the preset's.
+  const repoZipName = (patchId: string) => repoPatches.find((p) => p.patch_id === patchId)?.zip_name
+
+  const applyPreset = (preset: PatchPreset, base: UpgradeFormData = formData) => {
     updateForm({
-      ...formData,
+      ...base,
       patch_type: preset.patch_type,
       patch_id: preset.patch_id,
-      patch_zip_name: preset.patch_zip_name,
+      patch_zip_name: repoZipName(preset.patch_id) ?? preset.patch_zip_name,
       patch_installer_script: preset.patch_installer_script ?? formData.patch_installer_script,
       kit_root: preset.kit_root,
       schema_output_path: preset.schema_output_path,
@@ -299,6 +348,14 @@ export function UpgradeForm() {
     })
   }
   const [repoPatches, setRepoPatches] = useState<RepoPatch[]>([])
+  const selectablePatches = formData.crr_base_installed
+    ? repoPatches.filter((p) => p.patch_id !== '37538920')
+    : repoPatches
+
+  const setCrrBase = (installed: boolean) => {
+    const first = (installed ? CRR_PATCH_PRESETS : PATCH_PRESETS)[0]
+    applyPreset(first, { ...formData, crr_base_installed: installed, skip_patch_order_check: false })
+  }
 
   // Load the GitLab PATCH/ list automatically once the connection is filled in.
   // Silent: if it cannot load, the Patch ID / ZIP fields stay plain text inputs.
@@ -328,7 +385,7 @@ export function UpgradeForm() {
   const selectRepoPatch = (patch: RepoPatch | undefined) => {
     if (!patch) return
     // A known patch: apply its card (kit root, schema path, PatchConfig mode) too.
-    const preset = PATCH_PRESETS.find((p) => p.patch_zip_name === patch.zip_name)
+    const preset = presets.find((p) => p.patch_id === patch.patch_id)
     if (preset) {
       applyPreset(preset)
       return
@@ -343,13 +400,14 @@ export function UpgradeForm() {
   const typeLabel = (t: PatchType | null) => (t ? PATCH_TYPE_INFO[t].label : 'type unknown')
 
   const getPatchLabel = (patchId: string) => {
-    const preset = PATCH_PRESETS.find((p) => p.patch_id === patchId)
+    const preset = presets.find((p) => p.patch_id === patchId)
     return preset?.patch_type_label || null
   }
 
-  const selectedPreset = PATCH_PRESETS.find(
+  const selectedPreset = presets.find(
     (preset) =>
-      preset.patch_id === formData.patch_id.trim() && preset.patch_zip_name === formData.patch_zip_name.trim()
+      preset.patch_id === formData.patch_id.trim() &&
+      [preset.patch_zip_name, repoZipName(preset.patch_id)].includes(formData.patch_zip_name.trim())
   )
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -521,6 +579,7 @@ export function UpgradeForm() {
   const reviewRows = [
     { label: 'Upgrade Enabled', value: formData.enabled ? 'Yes' : 'No' },
     { label: 'Target Host', value: formData.host, mono: true },
+    { label: 'CRR Base Installed', value: formData.crr_base_installed ? 'Yes' : 'No' },
     { label: 'Patch', value: selectedPreset ? `${selectedPreset.title} — ${selectedPreset.version}` : 'Custom' },
     { label: 'Patch Type', value: selectedPreset?.patch_type_label || PATCH_TYPE_INFO[formData.patch_type].label },
     { label: 'Patch ID', value: formData.patch_id, mono: true },
@@ -695,10 +754,34 @@ export function UpgradeForm() {
               </div>
               <SectionChevron />
             </summary>
+            <div className="mt-5 flex flex-col gap-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={formData.crr_base_installed}
+                  onChange={(e) => setCrrBase(e.target.checked)}
+                  disabled={disabled}
+                  className="h-4 w-4 rounded border-border"
+                />
+                CRR base installed (use the CRR patch order)
+              </label>
+              {formData.crr_base_installed && (
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={formData.skip_patch_order_check}
+                    onChange={(e) => setField('skip_patch_order_check', e.target.checked)}
+                    disabled={disabled}
+                    className="h-4 w-4 rounded border-border"
+                  />
+                  Skip patch order check (earlier patches were applied outside this tool)
+                </label>
+              )}
+            </div>
             <div className="mt-5">
               <Label className={labelClass}>Patch</Label>
               <div className="grid grid-cols-1 gap-2 md:grid-cols-3 xl:grid-cols-5" role="radiogroup">
-                {PATCH_PRESETS.map((preset) => {
+                {presets.map((preset) => {
                   const selected = selectedPreset?.key === preset.key
                   return (
                     <button
@@ -730,7 +813,7 @@ export function UpgradeForm() {
             <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
                 <Label className={labelClass}>Patch ID / Folder</Label>
-                {repoPatches.length > 0 ? (
+                {selectablePatches.length > 0 ? (
                   <Select
                     value={repoPatches.some((p) => p.patch_id === formData.patch_id) ? formData.patch_id : ''}
                     onChange={(e) => selectRepoPatch(repoPatches.find((p) => p.patch_id === e.target.value))}
@@ -739,7 +822,7 @@ export function UpgradeForm() {
                     <option value="" disabled>
                       {formData.patch_id ? `${formData.patch_id} (not in GitLab)` : 'Select a patch…'}
                     </option>
-                    {repoPatches.map((p) => (
+                    {selectablePatches.map((p) => (
                       <option key={p.zip_name} value={p.patch_id}>
                         {p.patch_id} — {getPatchLabel(p.patch_id) || typeLabel(p.patch_type)}
                       </option>
@@ -751,7 +834,7 @@ export function UpgradeForm() {
               </div>
               <div>
                 <Label className={labelClass}>Patch ZIP Name</Label>
-                {repoPatches.length > 0 ? (
+                {selectablePatches.length > 0 ? (
                   <Select
                     value={repoPatches.some((p) => p.zip_name === formData.patch_zip_name) ? formData.patch_zip_name : ''}
                     onChange={(e) => selectRepoPatch(repoPatches.find((p) => p.zip_name === e.target.value))}
@@ -760,7 +843,7 @@ export function UpgradeForm() {
                     <option value="" disabled>
                       {formData.patch_zip_name ? `${formData.patch_zip_name} (not in GitLab)` : 'Select a zip…'}
                     </option>
-                    {repoPatches.map((p) => (
+                    {selectablePatches.map((p) => (
                       <option key={p.zip_name} value={p.zip_name}>
                         {p.zip_name}
                         {p.size_bytes ? ` (${Math.round(p.size_bytes / 1048576)} MB)` : ''}

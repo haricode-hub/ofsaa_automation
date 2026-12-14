@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+from services import patch_order
 from services.utils import shell_escape
 
 from fastapi import APIRouter, HTTPException
@@ -316,6 +317,31 @@ class _PatchRun:
     def cancelled(self) -> bool:
         return tm.is_cancelled(self.task_id)
 
+    async def check_crr_order(self) -> bool:
+        """CRR environments only: earlier patches must be recorded on the server."""
+        if not self.request.crr_base_installed:
+            return True
+        read = await patch_order.read_applied_patches(self.svc.ssh_service, *self.ssh)
+        if not read.get("success"):
+            await self.fail("CRR patch order check failed", read.get("error"))
+            return False
+        result = patch_order.check_patch_order(
+            self.request.patch_id, read["applied"], skip_order_check=self.request.skip_patch_order_check
+        )
+        return await self.run_step(result, "CRR patch order check")
+
+    async def record_crr_patch(self) -> None:
+        """Called once no later failure can restore the pre-patch state."""
+        if not self.request.crr_base_installed:
+            return
+        result = await patch_order.record_applied_patch(self.svc.ssh_service, *self.ssh, self.request.patch_id)
+        if result.get("success"):
+            await self.forward(f"[OK] Recorded patch {self.request.patch_id} as applied")
+        else:
+            await self.forward(
+                f"[WARN] Patch {self.request.patch_id} is applied but could not be recorded: {result.get('error')}"
+            )
+
     async def check_dirs(self, required_dirs: dict[str, str]) -> bool:
         check_cmd = "; ".join(
             f"if [ -d {shell_escape(path)} ]; then echo 'OKATE:{label}'; "
@@ -593,6 +619,8 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
             required_dirs["backup source"] = run.app_backup_source
         if not await run.check_dirs(required_dirs) or run.cancelled():
             return
+        if not await run.check_crr_order() or run.cancelled():
+            return
 
         # Everything below is checked BEFORE anything is stopped (app stays up on failure).
         # DB grants the installer needs (V_$PARAMETER for IS_RAC, CTX_DDL for ECM text
@@ -784,6 +812,7 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
             await run.patch_failed("Restoring compatibility jars", jars_exploded)
             return
         await run.emit_logs(jars_exploded)
+        await run.record_crr_patch()
         if run.cancelled():
             return
 
@@ -870,6 +899,8 @@ async def _execute_aai_patch(task_id: str, request: UpgradeRequest) -> None:
         if request.backup_before_patch:
             required_dirs["backup source"] = run.app_backup_source
         if not await run.check_dirs(required_dirs) or run.cancelled():
+            return
+        if not await run.check_crr_order() or run.cancelled():
             return
 
         # Everything below is checked BEFORE anything is stopped, so a wrong
@@ -1026,6 +1057,7 @@ async def _execute_aai_patch(task_id: str, request: UpgradeRequest) -> None:
             await run.patch_failed("Restoring compatibility jars", jars_exploded)
             return
         await run.emit_logs(jars_exploded)
+        await run.record_crr_patch()
         if run.cancelled():
             return
 

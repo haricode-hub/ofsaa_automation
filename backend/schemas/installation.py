@@ -309,6 +309,12 @@ class UpgradeRequest(BaseModel):
                     "and copy its values from KDD_BUS_DMN_TEMP (needs the DB fields)",
     )
 
+    # CRR environments: patches must follow services/patch_order.py
+    crr_base_installed: bool = Field(default=False, description="CRR base is installed: enforce the CRR patch order")
+    skip_patch_order_check: bool = Field(
+        default=False, description="Continue although earlier CRR patches are not recorded on the server"
+    )
+
     # Application paths
     fic_home: str = Field(default="/u01/OFSAA/FICHOME", description="FIC_HOME")
     fic_server_bin: str = Field(
