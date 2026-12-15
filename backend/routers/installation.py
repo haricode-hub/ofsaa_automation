@@ -1930,21 +1930,6 @@ async def run_installation_process(task_id: str, request: InstallationRequest):
             await tm.append_output(task_id, "[INFO] BD Pack backup phase complete")
             await tm.append_output(task_id, "[CHECKPOINT] BD Pack checkpoint saved. ECM can be restored to this point if it fails.")
 
-            # In force_reinstall mode, BD was wiped and reinstalled from scratch.
-            # Purge stale ECM and SANC manifests so the backup gate doesn't mistakenly
-            # reuse manifests that no longer represent the current server state.
-            if request.installation_mode == "force_reinstall":
-                governor = svc.backup_restore_governor
-                purged = await governor.manifests.purge_manifests_for_tags(
-                    governor.db_target(request), request.host, ["ECM", "SANC", "CRR"]
-                )
-                if purged:
-                    await tm.append_output(task_id, f"[BACKUP-GOVERNOR] Force reinstall: purged {len(purged)} stale ECM/SANC manifest(s)")
-                    for p in purged:
-                        await tm.append_output(task_id, f"[BACKUP-GOVERNOR]   Removed: {p}")
-                else:
-                    await tm.append_output(task_id, "[BACKUP-GOVERNOR] Force reinstall: no stale ECM/SANC manifests to purge")
-
         else:
             if request.resume_from_checkpoint and tm.bd_checkpoint.get("completed"):
                 await tm.append_output(task_id, "[INFO] Resuming from BD Pack backup - skipping BD Pack installation")

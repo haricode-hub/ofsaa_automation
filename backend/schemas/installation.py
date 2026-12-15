@@ -98,13 +98,9 @@ class InstallationRequest(BaseModel):
     aai_weblogic_domain_home: Optional[str] = Field(default=None, description="WEBLOGIC_DOMAIN_HOME")
     aai_ftspshare_path: Optional[str] = Field(default="/u01/OFSAA/FTPSHARE", description="OFSAAI_FTPSHARE_PATH")
     aai_sftp_user_id: Optional[str] = Field(default="oracle", description="OFSAAI_SFTP_USER_ID")
-    installation_mode: Literal["fresh", "addon", "force_reinstall"] = Field(
+    installation_mode: Literal["fresh", "addon"] = Field(
         default="fresh",
-        description="Installation mode: fresh/addon/force_reinstall",
-    )
-    force_reinstall_bd: bool = Field(
-        default=False,
-        description="Explicit confirmation required before rerunning BD in force_reinstall mode",
+        description="Installation mode: fresh/addon",
     )
     install_sanc: Optional[bool] = Field(default=None, description="Install SANC module")
     install_crr: Optional[bool] = Field(default=None, description="Install CRR (OFS_CRR_PACK) module")
@@ -168,12 +164,6 @@ class InstallationRequest(BaseModel):
                 raise ValueError("Addon mode cannot run BD Pack. Select ECM, SANC and/or CRR only.")
             if not (self.install_ecm or self.install_sanc or self.install_crr):
                 raise ValueError("Addon mode requires ECM, SANC and/or CRR to be selected.")
-
-        if self.installation_mode == "force_reinstall":
-            if not self.install_bdpack:
-                raise ValueError("Force reinstall mode requires BD Pack to be selected.")
-            if not self.force_reinstall_bd:
-                raise ValueError("Force reinstall mode requires explicit BD reinstall confirmation.")
 
         return self
     ecm_prop_fsdf_upload_model: Optional[str] = Field(default="0", description="ECM FSDF_UPLOAD_MODEL")

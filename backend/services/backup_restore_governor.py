@@ -21,15 +21,11 @@ class BackupRestoreGovernorService:
 
         ECM  always gates on BD.
         SANC gates on ECM if an ECM manifest exists on disk, otherwise on BD.
-        In force_reinstall mode SANC always gates on BD (ECM state is gone).
         """
         if module_name == "ECM":
             return "BD"
 
         if module_name == "SANC":
-            # force_reinstall: BD just wiped + reinstalled — any ECM manifest is stale
-            if getattr(request, "installation_mode", "fresh") == "force_reinstall":
-                return "BD"
             # Check for ECM manifest from a prior run (even if install_ecm=False this run)
             ecm_manifest = await self.manifests.load_latest_manifest(self.db_target(request), request.host, "ECM")
             if ecm_manifest or getattr(request, "install_ecm", False):
@@ -38,8 +34,6 @@ class BackupRestoreGovernorService:
 
         if module_name == "CRR":
             # CRR gates on the newest earlier state: SANC, else ECM, else BD.
-            if getattr(request, "installation_mode", "fresh") == "force_reinstall":
-                return "BD"
             for tag, flag in (("SANC", "install_sanc"), ("ECM", "install_ecm")):
                 manifest = await self.manifests.load_latest_manifest(self.db_target(request), request.host, tag)
                 if manifest or getattr(request, flag, False):
@@ -165,7 +159,7 @@ class BackupRestoreGovernorService:
         params = build_backup_params(request, backup_tag)
 
         # CRR: any verified earlier-state backup is enough (SANC, else ECM, else BD).
-        if module_name == "CRR" and getattr(request, "installation_mode", "fresh") != "force_reinstall":
+        if module_name == "CRR":
             for cand in ("SANC", "ECM", "BD"):
                 cand_manifest = await self.manifests.load_latest_manifest(self.db_target(request), request.host, cand)
                 if not cand_manifest:

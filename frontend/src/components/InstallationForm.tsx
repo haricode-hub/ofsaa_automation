@@ -116,8 +116,7 @@ interface InstallationData {
   // CRR module flag
   install_crr: boolean
   
-  installation_mode: 'fresh' | 'addon' | 'force_reinstall'
-  force_reinstall_bd: boolean
+  installation_mode: 'fresh' | 'addon'
   install_bdpack: boolean
   install_ecm: boolean
   // Database SYS password for backup/restore/cleanup
@@ -157,20 +156,13 @@ const normalizeInstallationState = (data: InstallationData): InstallationData =>
     return {
       ...data,
       install_bdpack: false,
-      force_reinstall_bd: false,
     }
   }
 
-  if (data.installation_mode === 'force_reinstall') {
-    return {
-      ...data,
-      install_bdpack: true,
-    }
-  }
-
+  // A form saved by an older version may still hold the removed mode.
   return {
     ...data,
-    force_reinstall_bd: false,
+    installation_mode: 'fresh',
   }
 }
 
@@ -275,7 +267,6 @@ export function InstallationForm() {
     // CRR defaults
     install_crr: false,
     installation_mode: 'fresh',
-    force_reinstall_bd: false,
     install_bdpack: false,
     install_ecm: false,
     db_sys_password: '',
@@ -311,11 +302,6 @@ export function InstallationForm() {
     if (formData.installation_mode === 'addon') {
       if (formData.install_bdpack) errs.installation_mode = 'Addon mode cannot run BD Pack.'
       if (!formData.install_ecm && !formData.install_sanc && !formData.install_crr) errs.module_selection = 'Addon mode requires ECM, SANC and/or CRR.'
-    }
-
-    if (formData.installation_mode === 'force_reinstall') {
-      if (!formData.install_bdpack) errs.installation_mode = 'Force reinstall mode requires BD Pack.'
-      if (!formData.force_reinstall_bd) errs.force_reinstall_bd = 'Confirm BD reinstall to continue.'
     }
 
     // Main configuration — always required
@@ -521,7 +507,6 @@ export function InstallationForm() {
           aai_ftspshare_path: formData.aai_ftspshare_path,
           aai_sftp_user_id: formData.aai_sftp_user_id,
           installation_mode: formData.installation_mode,
-          force_reinstall_bd: formData.force_reinstall_bd,
           install_bdpack: formData.install_bdpack,
           install_ecm: formData.install_ecm,
           install_sanc: formData.install_sanc,
@@ -762,7 +747,6 @@ export function InstallationForm() {
       const next = { ...prev }
       delete next.installation_mode
       delete next.module_selection
-      delete next.force_reinstall_bd
       return next
     })
 
@@ -774,7 +758,6 @@ export function InstallationForm() {
       const next = { ...prev }
       delete next.installation_mode
       delete next.module_selection
-      delete next.force_reinstall_bd
       return next
     })
 
@@ -940,9 +923,9 @@ export function InstallationForm() {
             </div>
             <div className="rounded-lg border border-primary/25 bg-primary/5 px-4 py-3 text-sm text-foreground">
               <div className="font-semibold text-primary">Choose the mode based on the current target state.</div>
-              <div className="mt-1 text-xs text-muted-foreground">Use Fresh for first-time BD-led installs. Use Addon when BD already exists and you only want ECM, SANC and/or CRR. Use Force reinstall only when you intentionally want to rerun BD on an existing environment.</div>
+              <div className="mt-1 text-xs text-muted-foreground">Use Fresh for first-time BD-led installs. Use Addon when BD already exists and you only want ECM, SANC and/or CRR.</div>
             </div>
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <label className={`flex items-start gap-3 rounded-lg border px-4 py-3 text-sm cursor-pointer transition-colors ${formData.installation_mode === 'fresh' ? 'border-primary/40 bg-primary/5 text-foreground' : 'border-border bg-card/60 text-foreground'}`}>
                 <input
                   type="radio"
@@ -967,19 +950,6 @@ export function InstallationForm() {
                 <span>
                   <span className="block font-semibold">Addon mode</span>
                   <span className="block text-xs text-muted-foreground">BD is blocked. Only ECM, SANC and/or CRR can run.</span>
-                </span>
-              </label>
-              <label className={`flex items-start gap-3 rounded-lg border px-4 py-3 text-sm cursor-pointer transition-colors ${formData.installation_mode === 'force_reinstall' ? 'border-primary/40 bg-primary/5 text-foreground' : 'border-border bg-card/60 text-foreground'}`}>
-                <input
-                  type="radio"
-                  name="installation_mode"
-                  checked={formData.installation_mode === 'force_reinstall'}
-                  onChange={() => setInstallationMode('force_reinstall')}
-                  className="mt-1 accent-primary"
-                />
-                <span>
-                  <span className="block font-semibold">Force reinstall mode</span>
-                  <span className="block text-xs text-muted-foreground">BD runs again, but only after explicit confirmation.</span>
                 </span>
               </label>
             </div>
@@ -1014,27 +984,6 @@ export function InstallationForm() {
               CRR
             </label>
           </div>
-          {formData.installation_mode === 'force_reinstall' && (
-            <div className="mt-4 space-y-2 rounded-lg border border-warning/30 bg-warning/5 px-4 py-3">
-              <label className="inline-flex items-center gap-2 text-sm text-foreground cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={formData.force_reinstall_bd}
-                  onChange={() => {
-                    setFormErrors(prev => {
-                      const next = { ...prev }
-                      delete next.force_reinstall_bd
-                      return next
-                    })
-                    setFormData(prev => ({ ...prev, force_reinstall_bd: !prev.force_reinstall_bd }))
-                  }}
-                />
-                I confirm BD Pack should be reinstalled on this target.
-              </label>
-              <p className="text-[10px] text-muted-foreground">Use this only when you intentionally want to rerun BD on an existing environment.</p>
-              {formErrors.force_reinstall_bd && <p className="text-xs text-destructive">{formErrors.force_reinstall_bd}</p>}
-            </div>
-          )}
         </motion.div>
 
         <motion.div

@@ -21,8 +21,7 @@ Backup and restore tracker behavior is scenario-specific and must not show mixed
 3. The left step tracker must reflect the actual active module, not a previous or generic module.
 4. After backup validation or creation, control must return to the owning module before module steps continue.
 5. ECM failure must restore to BD state; SANC failure must restore to ECM if available, otherwise BD.
-6. Force reinstall mode must purge stale ECM and SANC manifests after BD rebuild.
-7. New ECM and SANC fields must remain additive and must not break backward compatibility for BD-only payloads.
+6. New ECM and SANC fields must remain additive and must not break backward compatibility for BD-only payloads.
 
 ## Purpose
 This repository implements **OFSAA Installation Automation** — a full-stack web application that automates Oracle Financial Services (OFSAA) installation, configuration, and WebLogic deployment on remote Linux servers via SSH.

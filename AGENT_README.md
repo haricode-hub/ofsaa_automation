@@ -65,15 +65,6 @@ Addon mode is for adding ECM and/or SANC to an already prepared base environment
 - Backup validation still occurs before the selected addon module.
 - Restore should roll back to the previously valid state, usually BD or ECM.
 
-### Force Reinstall
-
-Force reinstall mode is for rebuilding BD from scratch.
-
-- BD must run.
-- explicit confirmation is required
-- stale ECM and SANC manifests are purged after BD completes
-- any later SANC restore should use the current valid chain, not stale addon manifests
-
 ---
 
 ## Request Lifecycle
@@ -306,7 +297,6 @@ After success:
 
 - BD checkpoint is saved
 - BD backup is taken
-- in force reinstall mode stale ECM and SANC manifests are purged
 
 ---
 
@@ -746,72 +736,6 @@ Execution order:
 
 Tracker sequence:
 
-- `Backup`
-- `SANC Pack`
-- `Backup`
-
-### Force Reinstall BD
-
-Execution order:
-
-1. rebuild BD from scratch
-2. BD backup
-3. purge stale ECM and SANC manifests
-
-Tracker sequence:
-
-- `BD Pack`
-- `Backup`
-
-### Force Reinstall BD + ECM
-
-Execution order:
-
-1. BD rebuild
-2. BD backup
-3. ECM steps
-4. ECM backup
-
-Tracker sequence:
-
-- `BD Pack`
-- `Backup`
-- `ECM Pack`
-- `Backup`
-
-### Force Reinstall BD + SANC
-
-Execution order:
-
-1. BD rebuild
-2. BD backup
-3. validate previous state for SANC, which will now be BD
-4. SANC steps
-5. SANC backup
-
-Tracker sequence:
-
-- `BD Pack`
-- `Backup`
-- `SANC Pack`
-- `Backup`
-
-### Force Reinstall BD + ECM + SANC
-
-Execution order:
-
-1. BD rebuild
-2. BD backup
-3. ECM steps
-4. ECM backup
-5. SANC steps
-6. SANC backup
-
-Tracker sequence:
-
-- `BD Pack`
-- `Backup`
-- `ECM Pack`
 - `Backup`
 - `SANC Pack`
 - `Backup`
