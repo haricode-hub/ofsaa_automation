@@ -294,6 +294,9 @@ class UpgradeRequest(BaseModel):
     execute_pre_post_scripts: str = Field(default="1", description="EXECUTE_PRE_AND_POST_SCRIPTS")
     fsdf_upload_model: str = Field(default="1", description="FSDF_UPLOAD_MODEL")
     data_cm_tbsp: str = Field(default="DATA_CM_TBSP", description="DATA_CM_TBSP")
+    rr_upload_model: str = Field(default="1", description="CRR patches: RR_UPLOAD_MODEL")
+    rrs_data_tbsp: str = Field(default="RRS_TABLE_SPACE", description="CRR patches: DATA_TABLE_SPACE")
+    rrs_index_tbsp: str = Field(default="RRS_INDEX_TABLE_SPACE", description="CRR patches: INDEX_TABLE_SPACE")
     idx_cm_tbsp: str = Field(default="IDX_CM_TBSP", description="IDX_CM_TBSP")
     big_data_enable: str = Field(default="FALSE", description="BIG_DATA_ENABLE")
     scoring_url: Optional[str] = Field(

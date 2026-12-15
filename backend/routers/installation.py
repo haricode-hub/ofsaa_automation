@@ -360,6 +360,17 @@ class _PatchRun:
             await self.forward(f"[OK] Found {line.split('OKATE:', 1)[1]}")
         return True
 
+    async def check_disk_space(self, installer_copy_dirs: tuple[str, ...] = ()) -> bool:
+        """Runs before anything is stopped, so a full disk never leaves the app down."""
+        result = await self.installer.check_upgrade_disk_space(
+            *self.ssh,
+            source_dir=self.app_backup_source,
+            backup_dir=self.app_backup_dir,
+            include_backup=self.request.backup_before_patch,
+            installer_copy_dirs=installer_copy_dirs,
+        )
+        return await self.run_step(result, "Disk space check")
+
     async def take_backup(self) -> bool:
         """Pre-patch app archive + DB schema export (only when backup_before_patch)."""
         request = self.request
@@ -621,6 +632,8 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
             return
         if not await run.check_crr_order() or run.cancelled():
             return
+        if not await run.check_disk_space() or run.cancelled():
+            return
 
         # Everything below is checked BEFORE anything is stopped (app stays up on failure).
         # DB grants the installer needs (V_$PARAMETER for IS_RAC, CTX_DDL for ECM text
@@ -667,6 +680,26 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
             f"{request.app_name}.ear", f"{request.app_name}.war", "WEB-INF", "lib",
         )
 
+        config_values = {
+            "schema_output_path": request.schema_output_path,
+            "execute_pre_post_scripts": request.execute_pre_post_scripts,
+            "fsdf_upload_model": request.fsdf_upload_model,
+            "data_cm_tbsp": request.data_cm_tbsp,
+            "idx_cm_tbsp": request.idx_cm_tbsp,
+            "big_data_enable": request.big_data_enable,
+            "scoring_url": request.scoring_url,
+            "rr_upload_model": request.rr_upload_model,
+            "rrs_data_tbsp": request.rrs_data_tbsp,
+            "rrs_index_tbsp": request.rrs_index_tbsp,
+            "template_only": request.patch_config_template_only,
+        }
+        config_check = await installer.check_patch_config(
+            *run.ssh, kit_root=request.kit_root, patch_zip_name=request.patch_zip_name,
+            config_values=config_values,
+        )
+        if not await run.run_step(config_check, "PatchConfig.xml check") or run.cancelled():
+            return
+
         # ── Step 2: stop target managed server + services, keep FICServer ──
         await run.set_step(1)
         stop_result = await installer.stop_services_keep_ficserver(
@@ -696,16 +729,7 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
             kit_root=request.kit_root,
             patch_id=request.patch_id,
             patch_zip_name=request.patch_zip_name,
-            config_values={
-                "schema_output_path": request.schema_output_path,
-                "execute_pre_post_scripts": request.execute_pre_post_scripts,
-                "fsdf_upload_model": request.fsdf_upload_model,
-                "data_cm_tbsp": request.data_cm_tbsp,
-                "idx_cm_tbsp": request.idx_cm_tbsp,
-                "big_data_enable": request.big_data_enable,
-                "scoring_url": request.scoring_url,
-                "template_only": request.patch_config_template_only,
-            },
+            config_values=config_values,
             on_output_callback=run.forward,
         )
         # Nothing has been changed yet (only extraction), so no restore is needed.
@@ -720,6 +744,21 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
 
         # ── Step 6: run the patch installer ─────────────────────────────────
         await run.set_step(5)
+        # Sanctions: clear TF_BUS_DMN_NM (after saving it) or the model upload fails.
+        if request.patch_id in installer.TF_BUS_DMN_MODEL_PATCHES:
+            saved = await installer.save_tf_bus_dmn_nm(
+                db_ssh_host=request.db_ssh_host,
+                db_ssh_username=request.db_ssh_username,
+                db_ssh_password=request.db_ssh_password,
+                db_sys_password=request.db_sys_password,
+                db_oracle_sid=request.db_oracle_sid,
+                db_pdb=request.db_jdbc_service,
+                atomic_schema=request.schema_atomic_schema_name,
+            )
+            if not saved.get("success"):
+                await run.patch_failed("Saving TF_BUS_DMN_NM", {**saved, "no_changes": True})
+                return
+            await run.emit_logs(saved)
         install_result = await installer.run_patch_installer(
             *run.ssh,
             kit_root=request.kit_root,
@@ -901,6 +940,10 @@ async def _execute_aai_patch(task_id: str, request: UpgradeRequest) -> None:
         if not await run.check_dirs(required_dirs) or run.cancelled():
             return
         if not await run.check_crr_order() or run.cancelled():
+            return
+        # OFSAAIUpdate.sh copies FIC_HOME and FTPSHARE itself (FICHOME_BKP, FTPSHARE_BKP).
+        installer_copies = (fic_home, posixpath.join(posixpath.dirname(fic_home), "FTPSHARE"))
+        if not await run.check_disk_space(installer_copies) or run.cancelled():
             return
 
         # Everything below is checked BEFORE anything is stopped, so a wrong

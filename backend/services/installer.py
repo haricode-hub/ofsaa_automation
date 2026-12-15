@@ -15,6 +15,10 @@ from .utils import shell_escape
 logger = logging.getLogger(__name__)
 
 
+# Free space a patch run needs besides the backup: EAR/WAR copies and the exploded deployment.
+UPGRADE_WORKING_SPACE_GB = 6
+
+
 class InstallerService:
     """Download installer kit and run envCheck."""
 
@@ -5245,6 +5249,12 @@ pgrep -af '[f]icserver' || true
         ("BIG_DATA_ENABLE", "big_data_enable"),
         ("SCORING_URL", "scoring_url"),
     ]
+    # CRR patches: filled only when the patch's own template has the variable, never appended.
+    _PATCH_CONFIG_TEMPLATE_FIELDS = [
+        ("RR_UPLOAD_MODEL", "rr_upload_model"),
+        ("DATA_TABLE_SPACE", "rrs_data_tbsp"),
+        ("INDEX_TABLE_SPACE", "rrs_index_tbsp"),
+    ]
 
     @classmethod
     def _build_patch_config_xml(cls, template: str, config_values: dict) -> dict:
@@ -5262,7 +5272,7 @@ pgrep -af '[f]icserver' || true
         logs: list[str] = []
         form = {
             name: str(config_values.get(key) or "").strip()
-            for name, key in cls._PATCH_CONFIG_FIELDS
+            for name, key in cls._PATCH_CONFIG_FIELDS + cls._PATCH_CONFIG_TEMPLATE_FIELDS
         }
         pattern = re.compile(r'<Variable\s+name="([^"]+)"\s*>(.*?)</Variable>', re.S)
         template_vars = [(m.group(1), m.group(2).strip()) for m in pattern.finditer(template or "")]
@@ -5300,6 +5310,34 @@ pgrep -af '[f]icserver' || true
         for name, value in final:
             logs.append(f"[INFO] PatchConfig {name}={value}")
         return {"logs": logs, "xml": "\n".join(lines) + "\n"}
+
+    async def check_patch_config(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        *,
+        kit_root: str,
+        patch_zip_name: str,
+        config_values: dict,
+    ) -> dict:
+        """Fill the PatchConfig.xml template straight from the zip, before anything is stopped."""
+        located = await self._locate_patch_zip(
+            host, username, password, kit_root=kit_root, patch_zip_name=patch_zip_name,
+        )
+        if not located.get("success"):
+            return {"success": False, "logs": located.get("logs", []), "error": located.get("error")}
+        result = await self.ssh_service.execute_command(
+            host, username, password,
+            f"unzip -p {shell_escape(located['zip_path'])} '*conf/PatchConfig.xml'", timeout=600,
+        )
+        template = result.get("stdout") or ""
+        if "<Variable" not in template:
+            return {"success": True, "logs": ["[INFO] PatchConfig.xml will be checked after extraction"]}
+        built = self._build_patch_config_xml(template, config_values)
+        if built.get("error"):
+            return {"success": False, "logs": built.get("logs", []), "error": built["error"]}
+        return {"success": True, "logs": ["[OK] PatchConfig.xml values are complete"]}
 
     async def prepare_upgrade_patch(
         self,
@@ -5823,6 +5861,74 @@ ls -lh "$ARCHIVE"
             return {"success": False, "logs": result.get("logs", []), "error": result.get("error") or "Application backup failed"}
         result["logs"].append(f"[OK] Application backup created: {archive}")
         return {"success": True, "logs": result["logs"], "archive": archive}
+
+    async def check_upgrade_disk_space(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        *,
+        source_dir: str,
+        backup_dir: str,
+        include_backup: bool,
+        installer_copy_dirs: tuple[str, ...] = (),
+    ) -> dict:
+        """Fail before anything is stopped when a patch run would fill the disk.
+
+        Needed = the app backup archive (about 60% of ``source_dir``) + the
+        directories the patch installer copies itself (AAI) + working space for
+        the EAR/WAR copies and the exploded deployment.
+        """
+        copies = " ".join(shell_escape(path) for path in installer_copy_dirs)
+        script = (
+            f"S={shell_escape(source_dir)}; B={shell_escape(backup_dir)}; "
+            'while [ ! -d "$B" ]; do B=$(dirname "$B"); done; '
+            'echo "SRC_FREE=$(df -Pk "$S" | awk \'NR==2{print $4}\')"; '
+            'echo "BKP_FREE=$(df -Pk "$B" | awk \'NR==2{print $4}\')"; '
+            'echo "SAME_FS=$([ "$(stat -c %d "$S")" = "$(stat -c %d "$B")" ] && echo 1 || echo 0)"'
+        )
+        if include_backup:
+            script += '; echo "SRC_USED=$(du -sk "$S" 2>/dev/null | awk \'{print $1}\')"'
+        if copies:
+            script += f'; echo "COPY_USED=$(du -skc {copies} 2>/dev/null | awk \'END{{print $1}}\')"'
+        result = await self.ssh_service.execute_command(
+            host, username, password, "bash -c " + shell_escape(script), timeout=900
+        )
+        values: dict[str, int] = {}
+        for line in (result.get("stdout") or "").splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and value.strip().isdigit():
+                values[key] = int(value)
+        required = {"SRC_FREE", "BKP_FREE", "SAME_FS"}
+        if include_backup:
+            required.add("SRC_USED")
+        if copies:
+            required.add("COPY_USED")
+        if not required <= values.keys():
+            detail = result.get("stderr") or "could not read disk usage"
+            return {"success": False, "logs": [], "error": f"Disk space check failed: {detail}"}
+
+        gb = 1024 * 1024
+        work = UPGRADE_WORKING_SPACE_GB * gb + values.get("COPY_USED", 0)
+        archive = int(values.get("SRC_USED", 0) * 0.6)
+        if values["SAME_FS"]:
+            checks = [(source_dir, work + archive, values["SRC_FREE"])]
+        else:
+            checks = [(source_dir, work, values["SRC_FREE"])]
+            if include_backup:
+                checks.append((backup_dir, archive, values["BKP_FREE"]))
+        logs = []
+        for path, need, free in checks:
+            summary = f"{path}: {free / gb:.1f} GB free, about {need / gb:.1f} GB needed"
+            if free < need:
+                return {
+                    "success": False,
+                    "logs": logs,
+                    "error": f"Not enough disk space on {summary}. Remove or move old backups, "
+                             "or enlarge the disk, then run the patch again.",
+                }
+            logs.append(f"[OK] Disk space check passed for {summary}")
+        return {"success": True, "logs": logs}
 
     async def restore_upgrade_application(
         self,
@@ -6530,6 +6636,124 @@ EOSQL
                     for e in errs)
         )
 
+    # BD data model patches that drop KDD_BUS_DMN.TF_BUS_DMN_NM.
+    TF_BUS_DMN_MODEL_PATCHES = {"37515870", "37025880"}
+
+    async def save_tf_bus_dmn_nm(
+        self,
+        *,
+        db_ssh_host: str,
+        db_ssh_username: str,
+        db_ssh_password: str,
+        db_sys_password: str,
+        db_oracle_sid: str,
+        db_pdb: str,
+        atomic_schema: str,
+    ) -> dict:
+        """BD 8.1.2.9 pre-install step on Sanctions (BD Installation Guide, "How to Apply").
+
+        The model upload cannot drop TF_BUS_DMN_NM while it holds data, so copy
+        KDD_BUS_DMN to KDD_BUS_DMN_SANC and set the column to NULL. No column or no
+        values (no Sanctions) -> nothing is changed.
+        """
+        logs: list[str] = []
+        fields = (db_ssh_host, db_ssh_username, db_ssh_password, db_sys_password,
+                  db_oracle_sid, db_pdb, atomic_schema)
+        if not all((v or "").strip() for v in fields):
+            logs.append(
+                "[WARN] DB fields not filled in: KDD_BUS_DMN.TF_BUS_DMN_NM not checked. With Sanctions "
+                "installed, the data model upload fails while this column holds data."
+            )
+            return {"success": True, "logs": logs}
+        if '"' in db_sys_password:
+            return {"success": False, "logs": logs, "error": "SYS password must not contain a double quote"}
+        for label, value in (("Oracle SID", db_oracle_sid), ("PDB", db_pdb), ("ATOMIC schema", atomic_schema)):
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]*", value.strip()):
+                return {"success": False, "logs": logs, "error": f"{label} '{value}' is not a valid Oracle name"}
+        sid, pdb, atomic = db_oracle_sid.strip(), db_pdb.strip(), atomic_schema.strip().upper()
+
+        sql_script = f"""#!/bin/bash
+OH=$(grep -E "^{sid}:" /etc/oratab 2>/dev/null | head -1 | cut -d: -f2)
+[ -z "$OH" ] && OH=$(grep -E '^[A-Za-z]' /etc/oratab 2>/dev/null | head -1 | cut -d: -f2)
+[ -n "$OH" ] || {{ echo "ERROR: ORACLE_HOME not found in /etc/oratab"; exit 2; }}
+export ORACLE_HOME="$OH" ORACLE_SID={shell_escape(sid)} PATH="$OH/bin:$PATH"
+sqlplus -s /nolog <<'EOSQL'
+whenever sqlerror exit 1 rollback
+set heading off feedback off define off sqlblanklines on
+connect sys/"{db_sys_password}" as sysdba
+select 'SYS_LOGIN_OK' from dual;
+alter session set container = {pdb};
+set serveroutput on
+declare
+  n_col  number;
+  n_val  number := 0;
+  n_tab  number;
+  n_diff number;
+begin
+  select count(*) into n_col from all_tab_columns
+   where owner = '{atomic}' and table_name = 'KDD_BUS_DMN' and column_name = 'TF_BUS_DMN_NM';
+  if n_col > 0 then
+    execute immediate 'select count(TF_BUS_DMN_NM) from {atomic}.KDD_BUS_DMN' into n_val;
+  end if;
+  if n_val = 0 then
+    dbms_output.put_line('NOTHING_TO_SAVE');
+    return;
+  end if;
+  select count(*) into n_tab from all_tables where owner = '{atomic}' and table_name = 'KDD_BUS_DMN_SANC';
+  if n_tab = 0 then
+    execute immediate 'create table {atomic}.KDD_BUS_DMN_SANC as select * from {atomic}.KDD_BUS_DMN';
+  end if;
+  -- never clear a value that is not in the copy (e.g. an old KDD_BUS_DMN_SANC)
+  execute immediate 'select count(*) from (
+      select BUS_DMN_CD, TF_BUS_DMN_NM from {atomic}.KDD_BUS_DMN where TF_BUS_DMN_NM is not null
+      minus select BUS_DMN_CD, TF_BUS_DMN_NM from {atomic}.KDD_BUS_DMN_SANC)' into n_diff;
+  if n_diff > 0 then
+    raise_application_error(-20001, 'KDD_BUS_DMN_SANC exists but does not hold the current values');
+  end if;
+  execute immediate 'update {atomic}.KDD_BUS_DMN set TF_BUS_DMN_NM = null';
+  commit;
+  dbms_output.put_line('SAVED=' || n_val);
+end;
+/
+select 'TF_SAVE_DONE' from dual;
+exit
+EOSQL
+"""
+        result = await self._run_db_oracle_script(
+            db_ssh_host, db_ssh_username, db_ssh_password, sql_script, "/tmp/ofsaa_save_tf_bus_dmn.sh"
+        )
+        if result.get("error"):
+            return {"success": False, "logs": logs, "error": result["error"]}
+        out = result.get("stdout") or ""
+        if "TF_SAVE_DONE" not in out:
+            ora = re.findall(r"ORA-\d+[^\n]*", out + (result.get("stderr") or ""))
+            return {"success": False, "logs": logs,
+                    "error": f"Saving TF_BUS_DMN_NM failed: {ora[0] if ora else out.strip()[-300:]}"}
+        saved = re.search(r"SAVED=(\d+)", out)
+        if saved:
+            logs.append(f"[OK] Saved {saved.group(1)} TF_BUS_DMN_NM value(s) to {atomic}.KDD_BUS_DMN_SANC and cleared the column")
+        else:
+            logs.append("[OK] KDD_BUS_DMN.TF_BUS_DMN_NM holds no data; nothing to save")
+        return {"success": True, "logs": logs}
+
+    async def _run_db_oracle_script(self, host: str, username: str, password: str, script: str, path: str) -> dict:
+        """Run a script holding the SYS password on the DB host as oracle, then delete it."""
+        write_cmd = (
+            f"umask 077; cat > {path} << 'EOFSCRIPT'\n{script}EOFSCRIPT\n"
+            f"chmod 700 {path}; id oracle >/dev/null 2>&1 && chown oracle {path}"
+        )
+        run_cmd = f"bash {path}" if username == "oracle" else f"su - oracle -c 'bash {path}'"
+        try:
+            await self.ssh_service.execute_command(host, username, password, write_cmd, timeout=60)
+            return await self.ssh_service.execute_command(host, username, password, run_cmd, timeout=300)
+        except Exception as exc:
+            return {"error": f"DB server step failed ({username}@{host}): {type(exc).__name__}: {exc}"}
+        finally:
+            try:
+                await self.ssh_service.execute_command(host, username, password, f"rm -f {path}", timeout=60)
+            except Exception:
+                pass
+
     async def restore_tf_bus_dmn_nm(
         self,
         *,
@@ -6545,10 +6769,10 @@ EOSQL
         """SANC patch post-install step (Oracle readme): put KDD_BUS_DMN.TF_BUS_DMN_NM back.
 
         The BD/ECM 8.1.2.9 data model drops TF_BUS_DMN_NM; its values were saved in
-        KDD_BUS_DMN_TEMP before that model upload. Sanctions (Transaction Filtering) needs
+        KDD_BUS_DMN_SANC (or KDD_BUS_DMN_TEMP) before that model upload. Sanctions (Transaction Filtering) needs
         the column, so after the SANC install.sh: add the column if missing, copy the
-        values from KDD_BUS_DMN_TEMP (matched on BUS_DMN_CD) and verify every value landed.
-        Idempotent. No KDD_BUS_DMN_TEMP -> column is still added, copy skipped with a warning.
+        values from that table (matched on BUS_DMN_CD) and verify every value landed.
+        Idempotent. Neither table -> column is still added, copy skipped with a warning.
 
         ``retry_sql``: the installer's own statements that failed with ORA-00904 on this
         column (text taken from its log); re-run in the ATOMIC schema once the column exists.
@@ -6589,6 +6813,7 @@ declare
   n_tmp  number;
   n_rows number;
   n_bad  number;
+  src    varchar2(30);
 begin
   select count(*) into n_col from all_tab_columns
    where owner = '{atomic}' and table_name = 'KDD_BUS_DMN' and column_name = 'TF_BUS_DMN_NM';
@@ -6598,22 +6823,24 @@ begin
   else
     dbms_output.put_line('COLUMN_PRESENT');
   end if;
-  select count(*) into n_tmp from all_tables where owner = '{atomic}' and table_name = 'KDD_BUS_DMN_TEMP';
+  select count(*), min(table_name) into n_tmp, src from all_tables
+   where owner = '{atomic}' and table_name in ('KDD_BUS_DMN_SANC', 'KDD_BUS_DMN_TEMP');
   if n_tmp = 0 then
     dbms_output.put_line('TEMP_MISSING');
     return;
   end if;
   execute immediate 'merge into {atomic}.KDD_BUS_DMN d
-      using (select BUS_DMN_CD, TF_BUS_DMN_NM from {atomic}.KDD_BUS_DMN_TEMP where TF_BUS_DMN_NM is not null) t
+      using (select BUS_DMN_CD, TF_BUS_DMN_NM from {atomic}.' || src || ' where TF_BUS_DMN_NM is not null) t
       on (d.BUS_DMN_CD = t.BUS_DMN_CD)
       when matched then update set d.TF_BUS_DMN_NM = t.TF_BUS_DMN_NM';
   n_rows := sql%rowcount;
   commit;
-  execute immediate 'select count(*) from {atomic}.KDD_BUS_DMN_TEMP t
+  execute immediate 'select count(*) from {atomic}.' || src || ' t
       where t.TF_BUS_DMN_NM is not null
         and not exists (select 1 from {atomic}.KDD_BUS_DMN d
                          where d.BUS_DMN_CD = t.BUS_DMN_CD and d.TF_BUS_DMN_NM = t.TF_BUS_DMN_NM)'
     into n_bad;
+  dbms_output.put_line('SOURCE=' || src);
   dbms_output.put_line('ROWS_COPIED=' || n_rows);
   dbms_output.put_line('MISSING_VALUES=' || n_bad);
 end;
@@ -6665,18 +6892,20 @@ EOSQL
         else:
             logs.append(f"[OK] {atomic}.KDD_BUS_DMN.TF_BUS_DMN_NM already present")
         if "TEMP_MISSING" in out:
-            logs.append(f"[WARN] {atomic}.KDD_BUS_DMN_TEMP not found - no values to copy back")
+            logs.append(f"[WARN] {atomic}.KDD_BUS_DMN_SANC / KDD_BUS_DMN_TEMP not found - no values to copy back")
             return {"success": True, "logs": logs}
         copied = re.search(r"ROWS_COPIED=(\d+)", out)
+        source = re.search(r"SOURCE=(\w+)", out)
+        source_name = source.group(1) if source else "the backup table"
         missing = re.search(r"MISSING_VALUES=(\d+)", out)
-        logs.append(f"[OK] Copied TF_BUS_DMN_NM from KDD_BUS_DMN_TEMP ({copied.group(1) if copied else '?'} row(s))")
+        logs.append(f"[OK] Copied TF_BUS_DMN_NM from {source_name} ({copied.group(1) if copied else '?'} row(s))")
         for line in re.findall(r"^VALUE .*$", out, flags=re.M):
             logs.append(f"       {line.strip()}")
         if not missing or missing.group(1) != "0":
             return {"success": False, "logs": logs,
                     "error": f"TF_BUS_DMN_NM verify failed: {missing.group(1) if missing else '?'} value(s) from "
-                             f"KDD_BUS_DMN_TEMP not found in KDD_BUS_DMN (BUS_DMN_CD missing?)"}
-        logs.append("[OK] Every TF_BUS_DMN_NM value from KDD_BUS_DMN_TEMP is in KDD_BUS_DMN")
+                             f"{source_name} not found in KDD_BUS_DMN (BUS_DMN_CD missing?)"}
+        logs.append(f"[OK] Every TF_BUS_DMN_NM value from {source_name} is in KDD_BUS_DMN")
         return {"success": True, "logs": logs}
 
     async def prepare_aai_patch(
