@@ -15,6 +15,7 @@ Endpoints:
 
 import asyncio
 import logging
+import os
 import uuid
 from datetime import datetime
 from typing import Optional
@@ -326,7 +327,8 @@ class _PatchRun:
             await self.fail("CRR patch order check failed", read.get("error"))
             return False
         result = patch_order.check_patch_order(
-            self.request.patch_id, read["applied"], skip_order_check=self.request.skip_patch_order_check
+            self.request.patch_id, read["applied"], skip_order_check=self.request.skip_patch_order_check,
+            version=self.request.patch_version,
         )
         return await self.run_step(result, "CRR patch order check")
 
@@ -688,6 +690,7 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
             "idx_cm_tbsp": request.idx_cm_tbsp,
             "big_data_enable": request.big_data_enable,
             "scoring_url": request.scoring_url,
+            "comm_log_path": request.comm_log_path,
             "rr_upload_model": request.rr_upload_model,
             "rrs_data_tbsp": request.rrs_data_tbsp,
             "rrs_index_tbsp": request.rrs_index_tbsp,
@@ -699,6 +702,13 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
         )
         if not await run.run_step(config_check, "PatchConfig.xml check") or run.cancelled():
             return
+        if request.patch_id in installer.COMMONS_LOGGING_PATCHES:
+            # Read-only, before anything is stopped (CRR 8.1.2.12 pre-installation step 6).
+            cl_check = await installer.fix_commons_logging(
+                *run.ssh, lib_dir=webroot_lib, apply=False, label="ficweb lib"
+            )
+            if not await run.run_step(cl_check, "commons-logging check") or run.cancelled():
+                return
 
         # ── Step 2: stop target managed server + services, keep FICServer ──
         await run.set_step(1)
@@ -735,6 +745,23 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
         # Nothing has been changed yet (only extraction), so no restore is needed.
         if not await run.run_step(prepare_result, "Preparing patch"):
             return
+        if request.patch_version == "8.1.2.12":
+            params_result = await installer.apply_params_conf(
+                *run.ssh,
+                path=f"{request.kit_root.rstrip('/')}/{request.patch_id}/conf/params.conf",
+                patch_id=request.patch_id,
+                web_type=request.webserver_type,
+                web_version=request.webserver_version,
+            )
+            if not await run.run_step(params_result, "Setting web server in params.conf"):
+                return
+        installer_java = ""
+        if (request.patch_version == "8.1.2.12" and request.installer_java_home
+                and request.patch_id in installer.WEBSERVER_PARAMS_REQUIRED):
+            java_result = await installer.ensure_java_override(*run.ssh, java_home=request.installer_java_home)
+            if not await run.run_step(java_result, "Preparing installer Java"):
+                return
+            installer_java = request.installer_java_home
 
         # ── Step 5: PatchConfig.xml (written in prepare step) ───────────────
         await run.set_step(4)
@@ -759,10 +786,19 @@ async def _execute_upgrade(task_id: str, request: UpgradeRequest) -> None:
                 await run.patch_failed("Saving TF_BUS_DMN_NM", {**saved, "no_changes": True})
                 return
             await run.emit_logs(saved)
+        if request.patch_id in installer.COMMONS_LOGGING_PATCHES:
+            cl_fix = await installer.fix_commons_logging(
+                *run.ssh, lib_dir=webroot_lib, apply=True, label="ficweb lib"
+            )
+            if not cl_fix.get("success"):
+                await run.patch_failed("commons-logging step", {**cl_fix, "no_changes": True})
+                return
+            await run.emit_logs(cl_fix)
         install_result = await installer.run_patch_installer(
             *run.ssh,
             kit_root=request.kit_root,
             patch_id=request.patch_id,
+            java_home=installer_java,
             on_output_callback=run.forward,
             on_prompt_callback=make_setup_prompt_callback(tm, task_id),
             timeout=7200,
@@ -1039,6 +1075,23 @@ async def _execute_aai_patch(task_id: str, request: UpgradeRequest) -> None:
             return
         if run.cancelled():
             return
+        if request.patch_version == "8.1.2.12":
+            params_result = await installer.apply_params_conf(
+                *run.ssh,
+                path=f"{os.path.dirname(prepared['installer_path'])}/params.conf",
+                patch_id=request.patch_id,
+                web_type=request.webserver_type,
+                web_version=request.webserver_version,
+            )
+            if not await run.run_step(params_result, "Setting web server in params.conf"):
+                return
+        installer_java = ""
+        if (request.patch_version == "8.1.2.12" and request.installer_java_home
+                and request.patch_id in installer.WEBSERVER_PARAMS_REQUIRED):
+            java_result = await installer.ensure_java_override(*run.ssh, java_home=request.installer_java_home)
+            if not await run.run_step(java_result, "Preparing installer Java"):
+                return
+            installer_java = request.installer_java_home
 
         # ── Step 7: chmod 755 + . $HOME/.profile + ./OFSAAIUpdate.sh ────────
         await run.set_step(6)
@@ -1046,6 +1099,7 @@ async def _execute_aai_patch(task_id: str, request: UpgradeRequest) -> None:
             *run.ssh,
             installer_path=prepared["installer_path"],
             fic_home=fic_home,
+            java_home=installer_java,
             on_output_callback=run.forward,
             on_prompt_callback=make_setup_prompt_callback(tm, task_id),
             timeout=7200,

@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field, model_validator
+import re
+
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Any, Optional, List, Dict, Literal
 
 class InstallationRequest(BaseModel):
@@ -292,6 +294,20 @@ class UpgradeRequest(BaseModel):
     scoring_url: Optional[str] = Field(
         default=None, description="SCORING_URL (host:port); used only when the patch's PatchConfig.xml has it"
     )
+    comm_log_path: Optional[str] = Field(
+        default=None, description="BD 8.1.2.12: COMM_LOG_PATH (folder for the KYC Onboarding Services logs)"
+    )
+    webserver_type: str = Field(
+        default="WEBLOGIC", description="8.1.2.12: WEBSERVER_TYPE written to the patch's params.conf (WEBLOGIC | TOMCAT | WEBSPHERE)"
+    )
+    webserver_version: str = Field(
+        default="14.1.2", description="8.1.2.12: WEBSERVER_VERSION written to the patch's params.conf (e.g. 14.1.2)"
+    )
+    installer_java_home: str = Field(
+        default="/u01/oracle/Middleware/jdk-17.0.17",
+        description="8.1.2.12 installers (AAI, BD, ECM, SANC): run the installer with this Java. WebLogic 14.1.2 "
+                    "needs Java 17 but the oracle profile points at Java 11. Empty = keep the profile's Java.",
+    )
     patch_config_template_only: bool = Field(
         default=False,
         description="Write only the variables in the patch's own PatchConfig.xml (fill its ## placeholders); add no extra form values",
@@ -306,6 +322,9 @@ class UpgradeRequest(BaseModel):
     crr_base_installed: bool = Field(default=False, description="CRR base is installed: enforce the CRR patch order")
     skip_patch_order_check: bool = Field(
         default=False, description="Continue although earlier CRR patches are not recorded on the server"
+    )
+    patch_version: Literal["8.1.2.9", "8.1.2.12"] = Field(
+        default="8.1.2.9", description="Release whose CRR patch order applies (services/patch_order.py)"
     )
 
     # Application paths
@@ -386,6 +405,14 @@ class UpgradeRequest(BaseModel):
     db_ssh_host: Optional[str] = Field(default=None, description="DB server SSH host")
     db_ssh_username: Optional[str] = Field(default=None, description="DB server SSH username")
     db_ssh_password: Optional[str] = Field(default=None, description="DB server SSH password")
+
+    @field_validator("installer_java_home")
+    @classmethod
+    def _check_installer_java_home(cls, v: str) -> str:
+        v = (v or "").strip()
+        if v and (not re.fullmatch(r"/[A-Za-z0-9_./-]+", v) or ".." in v):
+            raise ValueError("installer_java_home must be an absolute path such as /u01/oracle/Middleware/jdk-17.0.17")
+        return v
 
     @model_validator(mode="after")
     def _validate_backup_fields(self) -> "UpgradeRequest":

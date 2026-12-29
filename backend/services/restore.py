@@ -184,7 +184,6 @@ class RestoreService:
             latest_file = (latest_result.get("stdout") or "").strip()
 
             if latest_file:
-                import re
                 m = re.search(rf"ofs_{backup_tag}_bkp_(\d{{8}}_\d{{6}})_01\.dmp", latest_file)
                 if m:
                     ts = m.group(1)

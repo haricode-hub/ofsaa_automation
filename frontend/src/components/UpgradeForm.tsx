@@ -31,6 +31,7 @@ export interface UpgradeFormData {
 
   crr_base_installed: boolean
   skip_patch_order_check: boolean
+  patch_version: '8.1.2.9' | '8.1.2.12'
 
   patch_type: PatchType
   patch_installer_script: string
@@ -48,6 +49,10 @@ export interface UpgradeFormData {
   idx_cm_tbsp: string
   big_data_enable: string
   scoring_url: string
+  comm_log_path: string
+  webserver_type: string
+  webserver_version: string
+  installer_java_home: string
   patch_config_template_only: boolean
   restore_tf_bus_dmn_nm: boolean
 
@@ -91,6 +96,7 @@ const DEFAULT_DATA: UpgradeFormData = {
 
   crr_base_installed: false,
   skip_patch_order_check: false,
+  patch_version: '8.1.2.9',
 
   patch_type: 'bd_patch',
   patch_installer_script: 'OFSAAIUpdate.sh',
@@ -109,6 +115,10 @@ const DEFAULT_DATA: UpgradeFormData = {
   idx_cm_tbsp: 'IDX_CM_TBSP',
   big_data_enable: 'FALSE',
   scoring_url: '',
+  comm_log_path: '',
+  webserver_type: 'WEBLOGIC',
+  webserver_version: '14.1.2',
+  installer_java_home: '/u01/oracle/Middleware/jdk-17.0.17',
   patch_config_template_only: false,
   restore_tf_bus_dmn_nm: false,
 
@@ -281,6 +291,43 @@ const CRR_PATCH_PRESETS: PatchPreset[] = [
   crrPreset('37344204', 'CRR 8.1.2.9.0'),
 ].map((preset, index) => ({ ...preset, title: `Patch ${index + 1}` }))
 
+// 8.1.2.12 order (BFA installation document). Keep in step with CRR_PATCH_ORDER_81212 in backend/services/patch_order.py.
+const CRR_PATCH_PRESETS_81212: PatchPreset[] = [
+  bdPreset('38708811', 'BD Prescript'),
+  bdPreset('37515870', 'BD 8.1.2.0.22 CRR'),
+  crrPreset('37529329', 'CRR 8.1.2.0.2'),
+  crrPreset('37529337', 'CRR 8.1.2.0.3'),
+  {
+    key: 'p38681161',
+    title: '',
+    version: 'AAI 8.1.2.6.0',
+    patch_type: 'aai_ml_patch' as const,
+    patch_id: '38681161',
+    patch_zip_name: 'p38681161_81200_Linux-x86-64.zip',
+    patch_installer_script: 'OFSAAIUpdate.sh',
+    kit_root: BD_KIT_ROOT,
+    schema_output_path: BD_SCHEMA_OUTPUT,
+  },
+  {
+    ...bdPreset('39073828', 'BD 8.1.2.12.0'),
+    patch_zip_name: 'p39073828_81200_Linux-x86-64.zip',
+  },
+  {
+    ...bdPreset('39025972', 'ECM 8.1.2.12.0'),
+    kit_root: ECM_KIT_ROOT,
+    schema_output_path: ECM_SCHEMA_OUTPUT,
+    patch_type_label: 'ECM Patch (install.sh)',
+  },
+  {
+    ...bdPreset('39107415', 'SANC 8.1.2.12.0'),
+    kit_root: SANC_KIT_ROOT,
+    schema_output_path: SANC_SCHEMA_OUTPUT,
+    patch_type_label: 'SANC Patch (install.sh)',
+    restore_tf_bus_dmn_nm: true,
+  },
+  crrPreset('39694032', 'CRR 8.1.2.12.0'),
+].map((preset, index) => ({ ...preset, title: `Patch ${index + 1}` }))
+
 const BACKUP_REQUIRED_FIELDS: Array<[keyof UpgradeFormData, string]> = [
   ['db_ssh_host', 'DB SSH host'],
   ['db_ssh_username', 'DB SSH username'],
@@ -329,7 +376,8 @@ export function UpgradeForm() {
 
   const isAai = formData.patch_type === 'aai_ml_patch'
 
-  const presets = formData.crr_base_installed ? CRR_PATCH_PRESETS : PATCH_PRESETS
+  const crrPresets = formData.patch_version === '8.1.2.12' ? CRR_PATCH_PRESETS_81212 : CRR_PATCH_PRESETS
+  const presets = formData.crr_base_installed ? crrPresets : PATCH_PRESETS
 
   // The zip name GitLab actually has for this patch wins over the preset's.
   const repoZipName = (patchId: string) => repoPatches.find((p) => p.patch_id === patchId)?.zip_name
@@ -353,8 +401,18 @@ export function UpgradeForm() {
     : repoPatches
 
   const setCrrBase = (installed: boolean) => {
-    const first = (installed ? CRR_PATCH_PRESETS : PATCH_PRESETS)[0]
+    const first = (installed ? crrPresets : PATCH_PRESETS)[0]
     applyPreset(first, { ...formData, crr_base_installed: installed, skip_patch_order_check: false })
+  }
+
+  const setPatchVersion = (version: '8.1.2.9' | '8.1.2.12') => {
+    const first = (version === '8.1.2.12' ? CRR_PATCH_PRESETS_81212 : CRR_PATCH_PRESETS)[0]
+    applyPreset(first, {
+      ...formData,
+      patch_version: version,
+      skip_patch_order_check: false,
+      ...(version === '8.1.2.12' ? { backup_before_patch: true, restore_on_failure: true } : {}),
+    })
   }
 
   // Load the GitLab PATCH/ list automatically once the connection is filled in.
@@ -494,6 +552,10 @@ export function UpgradeForm() {
         patch_installer_script: formData.patch_installer_script.trim(),
         schema_password: formData.schema_password || null,
         scoring_url: formData.scoring_url.trim() || null,
+        comm_log_path: formData.comm_log_path.trim() || null,
+        webserver_type: formData.webserver_type.trim().toUpperCase() || 'WEBLOGIC',
+        webserver_version: formData.webserver_version.trim() || '14.1.2',
+        installer_java_home: formData.installer_java_home.trim(),
         fic_app_home: formData.fic_app_home.trim() || null,
         fic_db_home: formData.fic_db_home.trim() || null,
         agent_process_pattern: formData.agent_process_pattern.trim() || null,
@@ -525,6 +587,9 @@ export function UpgradeForm() {
   }
 
   const labelClass = 'mb-1.5 block text-xs font-semibold uppercase tracking-wider text-muted-foreground'
+  // 8.1.2.12: these installers read the web server from the patch's params.conf and stop if it is blank.
+  const needsWebserver = formData.patch_version === '8.1.2.12' &&
+    ['38681161', '39073828', '39025972', '39107415'].includes(formData.patch_id)
   const disabled = !formData.enabled
 
   const navSections: NavSection[] = [
@@ -766,6 +831,24 @@ export function UpgradeForm() {
                 CRR base installed (use the CRR patch order)
               </label>
               {formData.crr_base_installed && (
+                <div className="flex items-center gap-4 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Release
+                  {(['8.1.2.9', '8.1.2.12'] as const).map((version) => (
+                    <label key={version} className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="radio"
+                        name="patch_version"
+                        checked={formData.patch_version === version}
+                        onChange={() => setPatchVersion(version)}
+                        disabled={disabled}
+                        className="h-4 w-4 border-border"
+                      />
+                      {version}
+                    </label>
+                  ))}
+                </div>
+              )}
+              {formData.crr_base_installed && (
                 <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                   <input
                     type="checkbox"
@@ -927,7 +1010,29 @@ export function UpgradeForm() {
                   disabled={disabled}
                 />
               </div>
-              {/* Hidden for template-only patches (ECM 37013828): their PatchConfig.xml has no SCORING_URL */}
+              {/* Hidden for template-only patches (ECM 37013828): their PatchConfig.xml has no SCORING_URL.
+                  BD 8.1.2.12 (39073828) asks for SCORING_PROTOCOL_SERVER_PORT (same host:port) and COMM_LOG_PATH. */}
+              {formData.patch_id === '39073828' && (
+                <div>
+                  <Label className={labelClass}>SCORING_PROTOCOL_SERVER_PORT</Label>
+                  <Input
+                    value={formData.scoring_url}
+                    onChange={(e) => setField('scoring_url', e.target.value)}
+                    placeholder="hostIP:port"
+                    disabled={disabled}
+                  />
+                  <Label className={`${labelClass} mt-3`}>COMM_LOG_PATH</Label>
+                  <Input
+                    value={formData.comm_log_path}
+                    onChange={(e) => setField('comm_log_path', e.target.value)}
+                    placeholder="/u01/OFSAA/logs/kyc"
+                    disabled={disabled}
+                  />
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    BD 8.1.2.12: folder for the KYC Onboarding Services logs.
+                  </p>
+                </div>
+              )}
               {!formData.patch_config_template_only && (
                 <div>
                   <Label className={labelClass}>SCORING_URL</Label>
@@ -1165,6 +1270,46 @@ export function UpgradeForm() {
                 Restore the backup automatically if patching fails
               </label>
             </div>
+
+            {needsWebserver && (
+              <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <Label className={labelClass}>WEBSERVER_TYPE</Label>
+                  <Input
+                    value={formData.webserver_type}
+                    onChange={(e) => setField('webserver_type', e.target.value)}
+                    placeholder="WEBLOGIC"
+                    disabled={disabled}
+                  />
+                </div>
+                <div>
+                  <Label className={labelClass}>WEBSERVER_VERSION</Label>
+                  <Input
+                    value={formData.webserver_version}
+                    onChange={(e) => setField('webserver_version', e.target.value)}
+                    placeholder="14.1.2"
+                    disabled={disabled}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground sm:col-span-2">
+                  Written to the patch&apos;s params.conf before its installer runs (WEBLOGIC | TOMCAT | WEBSPHERE;
+                  version e.g. 14.1.2).
+                </p>
+                <div className="sm:col-span-2">
+                  <Label className={labelClass}>Installer Java home</Label>
+                  <Input
+                    value={formData.installer_java_home}
+                    onChange={(e) => setField('installer_java_home', e.target.value)}
+                    placeholder="/u01/oracle/Middleware/jdk-17.0.17"
+                    disabled={disabled}
+                  />
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    The installer runs with this Java (WebLogic 14.1.2 needs Java 17; the oracle profile still
+                    points at Java 11). Only the installer is affected. Leave empty to keep the profile&apos;s Java.
+                  </p>
+                </div>
+              </div>
+            )}
 
             {isAai && (
               <p className="mt-4 text-xs text-muted-foreground">

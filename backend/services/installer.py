@@ -4280,6 +4280,51 @@ EOSQL
 
     # ============== OFSAA SCRIPTS ==============
 
+    # One FICServer only: startofsaa.sh starts a new JVM even when one is already running, and
+    # the extra one cannot bind the port and just sits there (it also upsets the agent restart).
+    # Use ps, not pgrep -f: the real FICServer command line is so long that pgrep never sees the class name.
+    _FICSERVER_LIST = (
+        "ps -eo pid=,args= | grep -E 'com[.]iflex[.]fic[.]ficserver[.][F]ICServer( |$)' | awk '{print $1}'"
+    )  # [F] keeps grep off its own command line
+
+    @classmethod
+    def _single_ficserver_command(cls) -> str:
+        lst = cls._FICSERVER_LIST
+        return (
+            'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"; '
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do "
+            f"all=$({lst}); n=$(echo $all | wc -w); "
+            '[ "$n" -le 1 ] && { echo "count=$n"; exit 0; }; '
+            'keep=""; for p in $all; do ss -ltnp 2>/dev/null | grep -q "pid=$p," && keep="$keep $p"; done; '
+            'if [ -n "$keep" ]; then '
+            'for p in $all; do case " $keep " in *" $p "*) ;; *) '
+            '$SUDO kill -15 $p; sleep 3; kill -0 $p 2>/dev/null && $SUDO kill -9 $p; echo "stopped=$p";; esac; done; '
+            f"echo \"count=$({lst} | wc -l) kept=$keep\"; exit 0; fi; "
+            "sleep 5; done; echo no-listener"
+        )
+
+    async def ensure_single_ficserver(self, host: str, username: str, password: str) -> dict:
+        """Stop duplicate FICServer JVMs that hold no port, keeping the one that is listening."""
+        logs: list[str] = []
+        try:
+            result = await self.ssh_service.execute_command(
+                host, username, password, self._single_ficserver_command()
+            )
+        except Exception as exc:
+            logs.append(f"[WARN] FICServer duplicate check skipped: {exc}")
+            return {"success": True, "logs": logs, "stopped": []}
+        out = (result.get("stdout") or "").strip()
+        stopped = [line.split("=", 1)[1] for line in out.splitlines() if line.startswith("stopped=")]
+        if stopped:
+            logs.append(f"[OK] Stopped duplicate FICServer process(es): {', '.join(stopped)}; one FICServer remains")
+        elif "no-listener" in out:
+            logs.append("[WARN] FICServer is not listening yet; duplicate check could not tell the processes apart")
+        elif not result.get("success"):
+            logs.append(f"[WARN] FICServer duplicate check failed: {result.get('stderr') or out}")
+        else:
+            logs.append("[OK] Exactly one FICServer is running")
+        return {"success": True, "logs": logs, "stopped": stopped}
+
     async def run_startofsaa_script(
         self,
         host: str,
@@ -4349,6 +4394,8 @@ EOSQL
                 return {"success": False, "logs": logs, "error": error_msg}
             
             logs.append("[OK] startofsaa.sh executed successfully")
+            single = await self.ensure_single_ficserver(host, username, password)
+            logs.extend(single.get("logs", []))
             return {"success": True, "logs": logs}
         
         except Exception as e:
@@ -5256,6 +5303,22 @@ pgrep -af '[f]icserver' || true
         ("INDEX_TABLE_SPACE", "rrs_index_tbsp"),
     ]
 
+    # 8.1.2.12 templates keep a "##PLACEHOLDER##" as a variable's value; fill it by placeholder
+    # name when the variable's own name is not one we know. placeholder -> config_values key.
+    _PATCH_CONFIG_TOKEN_FIELDS = {
+        "SCHEMA_OUT_XML_PATH": "schema_output_path",
+        "EXECUTE_PRE_AND_POST_SCRIPTS": "execute_pre_post_scripts",
+        "FSDF_UPLOAD_MODEL": "fsdf_upload_model",
+        "BIG_DATA_ENABLE": "big_data_enable",
+        "SCORING_PROTOCOL_SERVER_PORT": "scoring_url",
+        "COMM_LOG_PATH": "comm_log_path",
+        "OFS_ECM_DATA_CM_TBSP": "data_cm_tbsp",
+        "OFS_ECM_IDX_CM_TBSP": "idx_cm_tbsp",
+        "RR_UPLOAD_MODEL": "rr_upload_model",
+        "OFS_RRS_DATA_TBSP": "rrs_data_tbsp",
+        "OFS_RRS_INDEX_TBSP": "rrs_index_tbsp",
+    }
+
     @classmethod
     def _build_patch_config_xml(cls, template: str, config_values: dict) -> dict:
         """Fill the patch's own PatchConfig.xml template with the form values.
@@ -5287,7 +5350,12 @@ pgrep -af '[f]icserver' || true
         final: list[tuple[str, str]] = []
         seen: set[str] = set()
         for name, template_value in template_vars:
-            value = form.get(name) or template_value
+            value = form.get(name)
+            if not value:
+                token = re.fullmatch(r"##(\w+)##", template_value)
+                key = cls._PATCH_CONFIG_TOKEN_FIELDS.get(token.group(1)) if token else None
+                value = str(config_values.get(key) or "").strip() if key else ""
+            value = value or template_value
             final.append((name, value))
             seen.add(name)
         if template_only:
@@ -5498,6 +5566,7 @@ fi
         *,
         kit_root: str,
         patch_id: str,
+        java_home: str = "",
         on_output_callback: Optional[Callable[[str], Any]] = None,
         on_prompt_callback: Optional[Callable[[str], Any]] = None,
         timeout: int = 7200,
@@ -5505,10 +5574,17 @@ fi
         """Run the patch installer as the oracle user with streamed output."""
         logs: list[str] = []
         patch_dir = f"{kit_root}/{patch_id}"
+        try:
+            java_export = self._java_env_export(java_home)
+        except ValueError as exc:
+            return {"success": False, "logs": logs, "error": str(exc)}
+        java_report = self._java_report_line(java_home)
 
         # Write a runner script and execute it as oracle (avoids nested quoting).
         runner_script = f"""#!/bin/bash
+{java_export}
 source /home/oracle/.profile >/dev/null 2>&1 || true
+{java_report}
 PATCH_DIR="{patch_dir}"
 if [ ! -d "$PATCH_DIR" ]; then echo "PATCH_DIR_MISSING: $PATCH_DIR"; exit 126; fi
 cd "$PATCH_DIR" || {{ echo "PATCH_DIR_CD_FAILED: $PATCH_DIR"; exit 126; }}
@@ -6637,7 +6713,193 @@ EOSQL
         )
 
     # BD data model patches that drop KDD_BUS_DMN.TF_BUS_DMN_NM.
-    TF_BUS_DMN_MODEL_PATCHES = {"37515870", "37025880"}
+    TF_BUS_DMN_MODEL_PATCHES = {"37515870", "37025880", "39073828"}
+
+    # CRR 8.1.2.12 pre-installation step 6: keep commons-logging-1.1.3.jar, remove 1.3.1.
+    COMMONS_LOGGING_PATCHES = {"39694032"}
+
+    # 8.1.2.12 installers read WEBSERVER_TYPE / WEBSERVER_VERSION from the patch's own
+    # params.conf and stop when they are blank. These four refuse to run without them;
+    # the CRR patch ships the same file, so it is filled only when the lines are there.
+    WEBSERVER_PARAMS_REQUIRED = {"38681161", "39073828", "39025972", "39107415"}
+    WEBSERVER_TYPES = ("WEBLOGIC", "TOMCAT", "WEBSPHERE")
+
+    @classmethod
+    def _params_conf_script(cls, path: str, web_type: str, web_version: str, *, required: bool) -> str:
+        """Bash that sets exactly WEBSERVER_TYPE / WEBSERVER_VERSION in params.conf (in place,
+        keeping owner and permissions) and prints each final line. Raises ValueError on a bad value."""
+        wtype = (web_type or "").strip().upper()
+        wver = (web_version or "").strip()
+        if wtype not in cls.WEBSERVER_TYPES:
+            raise ValueError(f"WEBSERVER_TYPE must be one of {', '.join(cls.WEBSERVER_TYPES)} (got {web_type!r})")
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+){1,4}", wver):
+            raise ValueError(f"WEBSERVER_VERSION must look like 14.1.2 (got {web_version!r})")
+        lines = [
+            "set -u",
+            f"F={shell_escape(path)}",
+            '[ -f "$F" ] || { echo "NO_FILE"; exit 0; }',
+            'T=$(grep -cE "^[[:space:]]*WEBSERVER_TYPE[[:space:]]*=" "$F")',
+            'V=$(grep -cE "^[[:space:]]*WEBSERVER_VERSION[[:space:]]*=" "$F")',
+            'if [ "$T" != 1 ] || [ "$V" != 1 ]; then echo "LINES_NOT_FOUND type=$T version=$V"; exit 0; fi',
+            f'sed -i -E "s|^[[:space:]]*WEBSERVER_TYPE[[:space:]]*=.*|WEBSERVER_TYPE={wtype}|" "$F" || {{ echo "SED_FAILED"; exit 3; }}',
+            f'sed -i -E "s|^[[:space:]]*WEBSERVER_VERSION[[:space:]]*=.*|WEBSERVER_VERSION={wver}|" "$F" || {{ echo "SED_FAILED"; exit 3; }}',
+            'grep -E "^WEBSERVER_(TYPE|VERSION)=" "$F" | sed "s/^/SET|/"',
+        ]
+        return "\n".join(lines)
+
+    async def apply_params_conf(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        *,
+        path: str,
+        patch_id: str,
+        web_type: str,
+        web_version: str,
+    ) -> dict:
+        """Fill WEBSERVER_TYPE / WEBSERVER_VERSION in a patch's params.conf before its installer runs."""
+        logs: list[str] = []
+        required = patch_id in self.WEBSERVER_PARAMS_REQUIRED
+        try:
+            script = self._params_conf_script(path, web_type, web_version, required=required)
+        except ValueError as exc:
+            return {"success": False, "logs": logs, "error": str(exc)}
+        result = await self.ssh_service.execute_command(
+            host, username, password, f"bash -c {shell_escape(script)}", timeout=60
+        )
+        out = (result.get("stdout") or "").strip()
+        if not result.get("success") or "SED_FAILED" in out:
+            return {"success": False, "logs": logs, "error": f"Could not update {path}: {(result.get('stderr') or out)[-200:]}"}
+        if "NO_FILE" in out or "LINES_NOT_FOUND" in out:
+            reason = "file not found" if "NO_FILE" in out else "WEBSERVER_TYPE/WEBSERVER_VERSION lines not found"
+            if required:
+                return {"success": False, "logs": logs, "error": f"{path}: {reason}; the installer cannot run without them"}
+            logs.append(f"[INFO] {path}: {reason}; nothing to set for patch {patch_id}")
+            return {"success": True, "logs": logs}
+        set_lines = [l.split("|", 1)[1] for l in out.splitlines() if l.startswith("SET|")]
+        if len(set_lines) != 2:
+            return {"success": False, "logs": logs, "error": f"{path}: could not confirm the web server values ({out[-200:]})"}
+        logs.append(f"[OK] params.conf updated ({path}): " + ", ".join(set_lines))
+        return {"success": True, "logs": logs}
+
+    # The 8.1.2.12 installers accept WebLogic 14.1.2 only with Java 17 (scripts/lib/server_profile.sh)
+    # and read Java from JAVA_BIN, which ~/.profile sets to Java 11 and which the installer
+    # re-sources itself. So a plain "export JAVA_BIN" before the installer is overwritten.
+    # The fix is a guarded block at the END of the profile that switches Java only when
+    # OFSAA_INSTALLER_JAVA_HOME is set. Every other login (FICServer, agents, ICC) is unaffected.
+    JAVA_OVERRIDE_MARK = "# OFSAA_INSTALLER_JAVA_OVERRIDE"
+    JAVA_HOME_PATTERN = r"/[A-Za-z0-9_./-]+"
+
+    @classmethod
+    def _java_override_profile_block(cls) -> str:
+        return "\n".join([
+            f"{cls.JAVA_OVERRIDE_MARK} (added by the OFSAA installer app; inert unless OFSAA_INSTALLER_JAVA_HOME is set)",
+            'if [ -n "${OFSAA_INSTALLER_JAVA_HOME:-}" ] && [ -x "${OFSAA_INSTALLER_JAVA_HOME}/bin/java" ]; then',
+            '  JAVA_HOME="${OFSAA_INSTALLER_JAVA_HOME}"; export JAVA_HOME',
+            '  JAVA_BIN="${OFSAA_INSTALLER_JAVA_HOME}/bin"; export JAVA_BIN',
+            '  PATH="${JAVA_BIN}:${PATH}"; export PATH',
+            "fi",
+        ])
+
+    @classmethod
+    def _java_env_export(cls, java_home: str) -> str:
+        """Shell line placed before the profile is sourced; empty when no override is wanted."""
+        jh = (java_home or "").strip()
+        if not jh:
+            return ""
+        if not re.fullmatch(cls.JAVA_HOME_PATTERN, jh) or ".." in jh:
+            raise ValueError(f"Installer Java home must be an absolute path (got {java_home!r})")
+        return f"export OFSAA_INSTALLER_JAVA_HOME={shell_escape(jh)}"
+
+    @classmethod
+    def _java_report_line(cls, java_home: str) -> str:
+        """Shell line printed after the profile is sourced, so the log shows the Java the installer got."""
+        if not (java_home or "").strip():
+            return ""
+        return 'echo "Installer Java: JAVA_HOME=$JAVA_HOME ($("$JAVA_BIN/java" -version 2>&1 | head -1))"'
+
+    async def ensure_java_override(
+        self, host: str, username: str, password: str, *, java_home: str, profile_path: str = "/home/oracle/.profile",
+    ) -> dict:
+        """Check the Java exists and add the guarded override block to the oracle profile once (profile backed up first)."""
+        logs: list[str] = []
+        try:
+            self._java_env_export(java_home)
+        except ValueError as exc:
+            return {"success": False, "logs": logs, "error": str(exc)}
+        jh = java_home.strip()
+        block = self._java_override_profile_block()
+        script = "\n".join([
+            "set -u",
+            f"J={shell_escape(jh)}",
+            f"P={shell_escape(profile_path)}",
+            '[ -x "$J/bin/java" ] || { echo "NO_JAVA"; exit 0; }',
+            '[ -f "$P" ] || { echo "NO_PROFILE"; exit 0; }',
+            f'if grep -q {shell_escape(self.JAVA_OVERRIDE_MARK)} "$P"; then echo "BLOCK_PRESENT"; else',
+            '  cp -p "$P" "$P.bak_before_java_override_$(date +%Y%m%d_%H%M%S)" || { echo "BACKUP_FAILED"; exit 3; }',
+            f"  printf '\\n%s\\n' {shell_escape(block)} >> \"$P\" || {{ echo \"APPEND_FAILED\"; exit 3; }}",
+            '  echo "BLOCK_ADDED"; fi',
+            'echo "JAVA|$("$J/bin/java" -version 2>&1 | head -1)"',
+        ])
+        result = await self.ssh_service.execute_command(
+            host, username, password, f"bash -c {shell_escape(script)}", timeout=60
+        )
+        out = (result.get("stdout") or "").strip()
+        if not result.get("success") or any(k in out for k in ("BACKUP_FAILED", "APPEND_FAILED")):
+            return {"success": False, "logs": logs, "error": f"Could not prepare the installer Java: {(result.get('stderr') or out)[-200:]}"}
+        if "NO_JAVA" in out:
+            return {"success": False, "logs": logs, "error": f"Installer Java not found: {jh}/bin/java"}
+        if "NO_PROFILE" in out:
+            return {"success": False, "logs": logs, "error": f"Oracle profile not found: {profile_path}"}
+        version = next((l.split("|", 1)[1] for l in out.splitlines() if l.startswith("JAVA|")), "")
+        added = "BLOCK_ADDED" in out
+        logs.append(
+            f"[OK] Installer Java ready: {jh} ({version}); profile override "
+            + ("added to " if added else "already in ") + profile_path
+        )
+        return {"success": True, "logs": logs}
+
+    async def fix_commons_logging(
+        self, host: str, username: str, password: str, *, lib_dir: str, apply: bool, label: str = "lib",
+    ) -> dict:
+        """Inspect (apply=False) or fix (apply=True) the commons-logging jars in ``lib_dir``.
+
+        Both jars: remove 1.3.1 and keep 1.1.3. Only 1.1.3: nothing to do (the document's note).
+        Only 1.3.1: fail, because removing it would leave no commons-logging jar.
+        """
+        script = "\n".join([
+            f"D={shell_escape(lib_dir)}",
+            '[ -d "$D" ] || { echo "MISSING_DIR"; exit 2; }',
+            '[ -f "$D/commons-logging-1.1.3.jar" ] && A=1 || A=0',
+            '[ -f "$D/commons-logging-1.3.1.jar" ] && B=1 || B=0',
+            'echo "STATE|$A|$B"',
+            *(['if [ "$A" = 1 ] && [ "$B" = 1 ]; then rm -f "$D/commons-logging-1.3.1.jar" && echo REMOVED; fi'] if apply else []),
+        ])
+        result = await self.ssh_service.execute_command(
+            host, username, password, f"bash -c {shell_escape(script)}", timeout=120
+        )
+        out = result.get("stdout") or ""
+        if "MISSING_DIR" in out:
+            return {"success": False, "logs": [], "error": f"commons-logging check: folder not found: {lib_dir}"}
+        state = next((l.split("|")[1:] for l in out.splitlines() if l.startswith("STATE|")), None)
+        if state is None:
+            return {"success": False, "logs": [], "error": f"commons-logging check failed: {(result.get('stderr') or out).strip()}"}
+        has_113, has_131 = state[0] == "1", state[1] == "1"
+        if has_131 and not has_113:
+            return {
+                "success": False, "logs": [],
+                "error": (f"{label}: only commons-logging-1.3.1.jar is present (no 1.1.3). The CRR 8.1.2.12 "
+                          "document says to keep 1.1.3; add that jar first. Nothing was changed."),
+            }
+        if has_113 and has_131:
+            msg = (f"[OK] {label}: removed commons-logging-1.3.1.jar, kept 1.1.3" if apply
+                   else f"[INFO] {label}: both commons-logging jars present; 1.3.1 will be removed before the patch")
+        elif has_113:
+            msg = f"[OK] {label}: only commons-logging-1.1.3.jar present; nothing to do"
+        else:
+            msg = f"[WARN] {label}: no commons-logging jar found; nothing to do"
+        return {"success": True, "logs": [msg]}
 
     async def save_tf_bus_dmn_nm(
         self,
@@ -7064,16 +7326,26 @@ ls -l "$INST"
         *,
         installer_path: str,
         fic_home: str,
+        java_home: str = "",
         on_output_callback: Optional[Callable[[str], Any]] = None,
         on_prompt_callback: Optional[Callable[[str], Any]] = None,
         timeout: int = 7200,
     ) -> dict:
-        """Run the AAI patch installer (e.g. OFSAAIUpdate.sh) as oracle, then scan new logs for errors."""
+        """Run the AAI patch installer (e.g. OFSAAIUpdate.sh) as oracle, then scan new logs for errors.
+
+        ``java_home`` (optional): run the installer with this Java; needs ensure_java_override first."""
         inst_dir = os.path.dirname(installer_path)
         inst_name = os.path.basename(installer_path)
         marker = "/tmp/ofsaa_aai_patch_start.marker"
+        try:
+            java_export = self._java_env_export(java_home)
+        except ValueError as exc:
+            return {"success": False, "logs": [], "error": str(exc)}
+        java_report = self._java_report_line(java_home)
         script = f"""#!/bin/bash
+{java_export}
 . "$HOME/.profile" >/dev/null 2>&1 || true
+{java_report}
 cd {shell_escape(inst_dir)} || {{ echo "ERROR: cannot cd to {inst_dir}"; exit 126; }}
 chmod 755 {shell_escape(inst_name)}
 touch {marker}
